@@ -9,7 +9,7 @@ import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { PALETTE_ROLES, ROLE_TEXT, contrastOf, paletteCandidates, suggestPalette, typedHexes, type Candidate, type ColorSource, type PaletteRole } from "../../core/picks.ts";
 import { googleFamilies, googleFont, googleFontsHref } from "../../core/fonts.ts";
 import { LIMITS } from "../../core/limits.ts";
-import { LOGO_ACCEPT, isSvg, logoProblem } from "../lib/images.ts";
+import { LOGO_ACCEPT, isSvg, logoProblem, prepareImage } from "../lib/images.ts";
 
 export type SetupStage = "photos" | "colors" | "fonts" | "references" | "built";
 export const SETUP_STEPS: { id: Exclude<SetupStage, "built">; name: string }[] = [
@@ -53,6 +53,9 @@ export function PhotosStep(props: {
   onUrl: (u: string) => void;
   busy: boolean;
   onLogo: (f: File | null) => void;
+  /** Keep the logo's own background box (by default code clears a flat one: core/logo-background.ts). */
+  keepBox: boolean;
+  onKeepBox: (keep: boolean) => void;
   onPhotos: (f: File[]) => void;
   onHeroes: (h: number[]) => void;
   onError: (m: string | null) => void;
@@ -67,9 +70,27 @@ export function PhotosStep(props: {
   const { logo, photos, heroes, busy } = props;
   const [dragging, setDragging] = useState(false);
   const thumbs = useMemo(() => photos.map((p) => URL.createObjectURL(p)), [photos]);
-  const logoThumb = useMemo(() => (logo ? URL.createObjectURL(logo) : null), [logo]);
+  // The logo tile shows the logo as posts will get it: on a checkerboard, its box cleared unless kept.
+  const [logoThumb, setLogoThumb] = useState<{ url: string; boxed: boolean } | null>(null);
+  useEffect(() => {
+    if (!logo) return setLogoThumb(null);
+    let live = true, url: string | null = null;
+    void prepareImage(logo, "logo", { keepBox: props.keepBox })
+      .catch(() => ({ file: logo, cleared: false as boolean | undefined }))
+      .then((r) => {
+        if (!live) return;
+        url = URL.createObjectURL(r.file);
+        setLogoThumb({ url, boxed: !!r.cleared });
+      });
+    return () => {
+      live = false;
+      if (url) URL.revokeObjectURL(url);
+    };
+  }, [logo, props.keepBox]);
+  const [hadBox, setHadBox] = useState(false);
+  useEffect(() => setHadBox(false), [logo]);
+  useEffect(() => void (logoThumb?.boxed && setHadBox(true)), [logoThumb]);
   useEffect(() => () => thumbs.forEach(URL.revokeObjectURL), [thumbs]);
-  useEffect(() => () => void (logoThumb && URL.revokeObjectURL(logoThumb)), [logoThumb]);
 
   function take(files: File[]) {
     const logoLike = !logo ? files.find((f) => isSvg(f) || (/^image\//.test(f.type) && /logo|wordmark|lockup/i.test(f.name))) : undefined;
@@ -125,13 +146,18 @@ export function PhotosStep(props: {
         <div className="photo-grid">
           {logo && (
             <figure className="photo-tile logo-tile">
-              {logoThumb && <img src={logoThumb} alt="" />}
+              {logoThumb && <img src={logoThumb.url} alt="" className={props.keepBox ? "" : "on-checker"} />}
               <figcaption>
                 <span className="mono">Logo</span>
                 <button type="button" className="quiet" onClick={() => props.onLogo(null)} aria-label={`Remove ${logo.name}`}>
                   Remove
                 </button>
               </figcaption>
+              {hadBox && (
+                <label className="logo-box small">
+                  <input type="checkbox" checked={props.keepBox} onChange={(e) => props.onKeepBox(e.target.checked)} /> Keep its background
+                </label>
+              )}
             </figure>
           )}
           {photos.map((p, i) => (

@@ -1,8 +1,10 @@
 // One place for the model, length cap and effort of every pipeline step.
 // Change a step's model here and nowhere else.
 export const STEPS = {
-  plan: { model: "claude-sonnet-5-5", max_tokens: 12000, effort: "high" },
-  write: { model: "claude-sonnet-5-5", max_tokens: 12000, effort: "high" },
+  // Plan and write run back to back before a poster's painter can start (~35 s on Scott's Dec 6
+  // run). Plan only picks a layout, a photo and an angle, so it runs at low effort; write at medium.
+  plan: { model: "claude-sonnet-5-5", max_tokens: 12000, effort: "low" },
+  write: { model: "claude-sonnet-5-5", max_tokens: 12000, effort: "medium" },
   // Compose (phase 6): designs each post's layout from the kit's layout-system chunk. Code checks
   // the result (core/compose.ts); the six templates are the fallback.
   compose: { model: "claude-sonnet-5-5", max_tokens: 10000, effort: "medium" },

@@ -435,6 +435,9 @@ main.kitpage .kitpage-lede { max-width: 42rem; }
 .photo-tile { position: relative; margin: 0; border-radius: var(--r-inner); overflow: hidden; background: var(--sunken); box-shadow: 0 0 0 1px var(--line); transition: box-shadow 0.25s var(--ease), transform 0.25s var(--ease); }
 .photo-tile img { display: block; width: 100%; aspect-ratio: 1; object-fit: cover; }
 .photo-tile.logo-tile img { object-fit: contain; padding: var(--s4); box-sizing: border-box; }
+.photo-tile.logo-tile img.on-checker { background: repeating-conic-gradient(var(--sunken) 0 25%, var(--line) 0 50%) 0 0 / 14px 14px; }
+.photo-tile .logo-box { display: flex; align-items: center; gap: 6px; padding: 0 8px 8px; color: var(--ink-2); cursor: pointer; }
+.photo-tile .logo-box input { margin: 0; }
 .photo-tile.hero { box-shadow: 0 0 0 2px var(--ink); transform: translateY(-2px); }
 .photo-tile figcaption { display: flex; justify-content: space-between; align-items: center; gap: var(--s1); padding: 6px 8px; font-size: 12px; min-width: 0; }
 .photo-tile figcaption span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

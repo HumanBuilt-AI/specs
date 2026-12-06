@@ -2,6 +2,7 @@
 // limit (and to the size Claude reads anyway), and sample their main colors in code so the model
 // confirms colors rather than guessing hex values.
 import { dominantColors, type Swatch } from "../../core/colors.ts";
+import { clearFlatBackground } from "../../core/logo-background.ts";
 
 /** Claude scales images down past about this long edge, so sending more costs upload time and nothing else. */
 const MAX_EDGE = 1568;
@@ -74,7 +75,7 @@ export function logoProblem(file: File): string | null {
  * long edge. A logo becomes PNG, so transparency survives, from any format the browser can open,
  * SVG included.
  */
-export async function prepareImage(file: File, kind: "image" | "logo"): Promise<{ file: File; colors: Swatch[] }> {
+export async function prepareImage(file: File, kind: "image" | "logo", opts: { keepBox?: boolean } = {}): Promise<{ file: File; colors: Swatch[]; cleared?: boolean }> {
   let bitmap: ImageBitmap;
   try {
     bitmap = kind === "logo" && isSvg(file) ? await svgBitmap(file) : await createImageBitmap(file);
@@ -86,14 +87,22 @@ export async function prepareImage(file: File, kind: "image" | "logo"): Promise<
     const colors = sample(bitmap);
     const scale = Math.min(1, MAX_EDGE / Math.max(bitmap.width, bitmap.height));
     const keepAsIs = kind === "logo" ? file.type === "image/png" : file.type === "image/jpeg";
-    if (scale === 1 && file.size <= MAX_UPLOAD_BYTES && keepAsIs) return { file, colors };
+    const { canvas, ctx } = draw(bitmap, Math.round(bitmap.width * scale), Math.round(bitmap.height * scale));
+    // A logo on a flat box loses the box (core/logo-background.ts), unless the owner keeps it.
+    // Colors were sampled above, so the box color still counts toward the palette.
+    let cleared = false;
+    if (kind === "logo" && !opts.keepBox) {
+      const data = ctx.getImageData(0, 0, canvas.width, canvas.height);
+      cleared = clearFlatBackground(data.data, canvas.width, canvas.height);
+      if (cleared) ctx.putImageData(data, 0, 0);
+    }
+    if (!cleared && scale === 1 && file.size <= MAX_UPLOAD_BYTES && keepAsIs) return { file, colors, cleared };
 
-    const { canvas } = draw(bitmap, Math.round(bitmap.width * scale), Math.round(bitmap.height * scale));
     let blob = kind === "logo" ? await toBlob(canvas, "image/png") : await toBlob(canvas, "image/jpeg", 0.85);
     if (blob.size > MAX_UPLOAD_BYTES) blob = await toBlob(canvas, "image/jpeg", 0.7);
     if (blob.size > MAX_UPLOAD_BYTES) throw new Error(`${file.name} is still too large after shrinking.`);
     const name = file.name.replace(/\.[^.]+$/, "") + (blob.type === "image/png" ? ".png" : ".jpg");
-    return { file: new File([blob], name, { type: blob.type }), colors };
+    return { file: new File([blob], name, { type: blob.type }), colors, cleared };
   } finally {
     bitmap.close();
   }
