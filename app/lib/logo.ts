@@ -1,6 +1,7 @@
 // Browser-only: the visitor's uploaded logo, ready to sign their posts.
 import { useEffect, useState } from "react";
 import { knockoutPixels } from "../../core/picks.ts";
+import { clearFlatBackground } from "../../core/logo-background.ts";
 
 /**
  * The visitor's logo as a small PNG data URL, so it travels inside each post (and its PNG
@@ -20,6 +21,26 @@ export async function logoDataUrl(sessionId: string, uploadId: string): Promise<
     return canvas.toDataURL("image/png");
   } catch {
     return null;
+  }
+}
+
+/** The logo with a flat background box cleared (core/logo-background.ts), or as is when it has none. */
+export async function clearBox(src: string): Promise<string> {
+  try {
+    const img = new Image();
+    img.src = src;
+    await img.decode();
+    const canvas = document.createElement("canvas");
+    canvas.width = img.naturalWidth;
+    canvas.height = img.naturalHeight;
+    const ctx = canvas.getContext("2d", { willReadFrequently: true })!;
+    ctx.drawImage(img, 0, 0);
+    const data = ctx.getImageData(0, 0, canvas.width, canvas.height);
+    if (!clearFlatBackground(data.data, canvas.width, canvas.height)) return src;
+    ctx.putImageData(data, 0, 0);
+    return canvas.toDataURL("image/png");
+  } catch {
+    return src;
   }
 }
 

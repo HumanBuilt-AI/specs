@@ -34,7 +34,7 @@ function Thumb({ sessionId, id }: { sessionId: string; id: string }) {
   return src ? <img src={src} alt="" /> : <div className="ref-thumb-wait" aria-hidden />;
 }
 
-export function ReferencesStep(props: { sessionId: string; onBack: () => void; onDone: () => void }) {
+export function ReferencesStep(props: { sessionId: string; onDone: () => void }) {
   const { sessionId } = props;
   const [view, setView] = useState<View>({ images: [], sliders: DEFAULT_SLIDERS, board: null });
   const [sliders, setSliders] = useState<Sliders>(DEFAULT_SLIDERS);
@@ -191,13 +191,10 @@ export function ReferencesStep(props: { sessionId: string; onBack: () => void; o
 
       <div className="step-actions">
         <button onClick={() => next(false)} disabled={!!busy}>
-          Build my kit
+          Continue
         </button>
         <button className="c-btn ghost" onClick={() => next(true)} disabled={!!busy}>
-          Skip: build my kit
-        </button>
-        <button className="c-btn ghost" onClick={props.onBack} disabled={!!busy}>
-          Back to fonts
+          Skip references
         </button>
       </div>
     </div>

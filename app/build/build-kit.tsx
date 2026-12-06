@@ -1,6 +1,6 @@
 "use client";
 
-// Upload screen and Brand DNA reveal (spec, user flow steps 2 and 3). The browser only sends
+// The onboarding flow: a welcome screen, one screen per setup step, then the results screen. The browser only sends
 // files and structured fields; the server writes every prompt. Extraction runs as many short
 // calls (one per upload, then one per kit chunk) because the deployed function is cut off at
 // about 30 seconds, and each answer is shown as soon as it lands.
@@ -12,14 +12,13 @@ import type { Swatch } from "../../core/colors.ts";
 import { call, callPatiently, pool, sendForm, type ApiError } from "../lib/api.ts";
 import { prepareImage } from "../lib/images.ts";
 import { ReferencesStep } from "./references-step.tsx";
-import { ColorsStep, FontsStep, PhotosStep, StartOver, StepRail, addFiles, sameFile, type SetupStage } from "./setup-steps.tsx";
+import { ColorsStep, FontsStep, LogoStep, PhotosStep, StartOver, StepShell, addFiles, sameFile, type SetupStage } from "./setup-steps.tsx";
 import { guessPurpose, notesPicks, type DocPurpose, type PaletteRole } from "../../core/picks.ts";
 import { Turnstile } from "../lib/turnstile.tsx";
 import Intake from "./intake.tsx";
-import { BrandBoard } from "./brand-board.tsx";
 import type { IntakeChunks } from "../../core/intake.ts";
 import { businessNameOf } from "../../core/session-kit.ts";
-import MakePosts from "./make-posts.tsx";
+import MakePosts, { BriefForm, EMPTY_BRIEF, keepBoxKey, type Brief } from "./make-posts.tsx";
 import { ReadingFinds } from "./reading-finds.tsx";
 
 type UploadKindApi = "image" | "logo" | "pdf" | "url" | "pasted" | "note" | "doc" | "font";
@@ -39,7 +38,6 @@ type Kit = {
 const SESSION_KEY = "specs.sessionId";
 const stageKey = (sid: string) => `specs.stage.${sid}`;
 const HEX = /#[0-9a-f]{6}\b/gi;
-const KIND_NAME: Record<UploadKindApi, string> = { image: "Photo", logo: "Logo", pdf: "PDF", url: "Website", pasted: "Website text", note: "Note", doc: "Text file", font: "Font" };
 const DOC_FILE = /\.(txt|md|markdown|json|css|csv)$/i;
 const fileKey = (f: File) => `${f.name}:${f.size}`;
 const PURPOSE_TEXT: Record<DocPurpose, string> = { facts: "Facts", voice: "Voice", skip: "Leave out" };
@@ -67,6 +65,7 @@ export default function BuildKit({ siteKey }: { siteKey: string }) {
   const [photos, setPhotos] = useState<File[]>([]);
   const [logo, setLogo] = useState<File | null>(null);
   const [keepBox, setKeepBox] = useState(false);
+  const [brief, setBrief] = useState<Brief>(EMPTY_BRIEF);
   const [pdf, setPdf] = useState<File | null>(null);
   const [docs, setDocs] = useState<File[]>([]);
   const [purposes, setPurposes] = useState<Record<string, DocPurpose>>({});
@@ -132,8 +131,10 @@ export default function BuildKit({ siteKey }: { siteKey: string }) {
         // Sessions from before the steps, or ones already drafting, go straight to the kit.
         // (Notes are read during the steps now, so a read alone doesn't mean drafting began.)
         const begun = kit.extraction.locked || Object.keys(kit.extraction.targets).length > 0;
-        const stageSaved = savedStage === "words" ? "references" : (savedStage as SetupStage | null);
-        const next: SetupStage = begun || (!stageSaved && kit.uploads.length) ? "built" : (stageSaved ?? "photos");
+        // Old names: "words" became References, "built" (the long page) became the results screen.
+        const stageSaved = savedStage === "words" ? "references" : savedStage === "built" ? "made" : (savedStage as SetupStage | null);
+        // The brief itself isn't kept across a reload, so a reload there shows the brief again.
+        const next: SetupStage = stageSaved ?? (begun || kit.uploads.length ? "made" : "photos");
         setStageState(next === "photos" && kit.uploads.length ? "colors" : next);
         return loadKit(saved!);
       })
@@ -261,15 +262,16 @@ export default function BuildKit({ siteKey }: { siteKey: string }) {
     const ids = new Map<File, string>();
     const kept = docs.filter((f) => (purposes[fileKey(f)] ?? guessPurpose(f.name)) !== "skip");
     setDocText((await Promise.all(kept.map((f) => f.text().catch(() => "")))).join("\n"));
-    // A logo dropped in with the photos ("tss-logo.png") is still the logo, when the logo slot is empty.
+    // A logo dropped in with the photos ("tss-logo.png") is still the logo, when the logo slot is
+    // empty. It goes up on the Logo step, once the owner has seen how its background is handled.
     const logoFile = logo ?? photos.find((p) => /logo/i.test(p.name)) ?? null;
+    if (logoFile && logoFile !== logo) setLogo(logoFile);
     // The website is the slowest read, so it goes up first and is read while the owner works on.
     const problems = url.trim() && !uploads.some((u) => u.kind === "url") ? await each([url.trim()], (u) => sendUpload(sid, { kind: "url", url: u })) : [];
-    problems.push(...await each([...(logoFile ? [logoFile] : []), ...photos.filter((p) => p !== logoFile)], async (f) => {
-      const kind = f === logoFile ? "logo" : "image";
-      setBusy(kind === "logo" ? `Preparing ${f.name}…` : `Shrinking and uploading ${f.name}…`);
-      const { file, colors } = await prepareImage(f, kind, { keepBox });
-      const up = await sendUpload(sid, { kind, file, colors: JSON.stringify(colors) }, file);
+    problems.push(...await each(photos.filter((p) => p !== logoFile), async (f) => {
+      setBusy(`Shrinking and uploading ${f.name}…`);
+      const { file, colors } = await prepareImage(f, "image");
+      const up = await sendUpload(sid, { kind: "image", file, colors: JSON.stringify(colors) }, file);
       ids.set(f, up.id);
     }));
     // Then the words: quick to send, read in the background like the rest.
@@ -285,6 +287,32 @@ export default function BuildKit({ siteKey }: { siteKey: string }) {
     if (heroIds.length) problems.push(...(await each([heroIds], (h) => savePicks(sid, { heroes: h }))));
     setBusy(null);
     if (problems.length) setError(problems.join(" "));
+    if (logoFile && !uploads.some((u) => u.kind === "logo")) return setStage(sid, "logo");
+    setStage(sid, "colors");
+    draftEarly(sid);
+  }
+
+  /** Step 2: the logo goes up as the owner saw it (its flat background cleared unless they kept it). */
+  async function submitLogo() {
+    if (!sessionId || !logo) return;
+    const sid = sessionId;
+    setError(null);
+    // Back from Colors and on again: the logo is already up, unless the owner changed the box choice.
+    let was: string | null = null;
+    try {
+      was = sessionStorage.getItem(keepBoxKey(sid));
+    } catch {}
+    if (uploads.some((u) => u.kind === "logo") && was === (keepBox ? "1" : "0")) return setStage(sid, "colors");
+    setBusy(`Preparing ${logo.name}…`);
+    const problems = await each([logo], async (f) => {
+      const { file, colors } = await prepareImage(f, "logo", { keepBox });
+      await sendUpload(sid, { kind: "logo", file, colors: JSON.stringify(colors) }, file);
+    });
+    try {
+      sessionStorage.setItem(keepBoxKey(sid), keepBox ? "1" : "0");
+    } catch {}
+    setBusy(null);
+    if (problems.length) return setError(problems.join(" "));
     setStage(sid, "colors");
     draftEarly(sid);
   }
@@ -351,7 +379,6 @@ export default function BuildKit({ siteKey }: { siteKey: string }) {
     const sid = sessionId;
     setWorking(true);
     try {
-      setStage(sid, "built");
       await Promise.all(queue.current.jobs);
       await early.current;
       const all = await call<Kit>("/api/kit", { sessionId: sid }).then((k) => k.uploads).catch(() => uploads);
@@ -404,7 +431,7 @@ export default function BuildKit({ siteKey }: { siteKey: string }) {
 
   // ---------- view ----------
 
-  const started = stage === "built";
+  const started = stage === "brief" || stage === "made";
   const photoReads = uploads.filter((u) => u.kind !== "font");
   const colorSources = useMemo(() => uploads.filter((u) => (u.kind === "logo" || u.kind === "image") && u.colors?.length).map((u) => ({ kind: u.kind as "logo" | "image", colors: u.colors! })), [uploads]);
   const uploadedFonts = useMemo(() => uploads.filter((u) => u.kind === "font" && u.family).map((u) => ({ family: u.family!, file: fontFiles[u.family!] })), [uploads, fontFiles]);
@@ -445,32 +472,49 @@ export default function BuildKit({ siteKey }: { siteKey: string }) {
     return notesPicks([docText, note, pasted, ...found].join("\n"));
   }, [docText, note, pasted, evidence]);
 
+  const readingNow = { done: photoReads.filter((u) => reads[u.id]?.status === "done").length, total: photoReads.length };
+  const hasLogo = !!logo || uploads.some((u) => u.kind === "logo");
+  const back = (to: SetupStage) => (sessionId ? () => setStage(sessionId, to) : undefined);
+  const heroPhoto = photos[heroes[0] ?? 0] ?? photos.find((p) => p !== logo) ?? null;
+
   return (
     <>
       {!sessionId && (
-        <div className="card">
-          <dl>
-            <dt>Live extraction</dt>
-            <dd>{STATE_TEXT[generation] ?? "Checking…"}</dd>
-          </dl>
-          {generation === "open" && (
-            <>
-              <p className="muted" style={{ marginTop: "1rem" }}>
-                A quick check that you&rsquo;re a person, then you can upload.
-              </p>
-              <Turnstile siteKey={siteKey} onToken={onToken} />
-              <button onClick={start} disabled={!token || !!busy}>
-                Start
-              </button>
-            </>
-          )}
-        </div>
+        <section className="welcome step-shell">
+          <p className="eyebrow">A new brand kit</p>
+          <h1 className="welcome-title">
+            Bring your brand. <span>Leave with pieces that match.</span>
+          </h1>
+          <ol className="welcome-steps">
+            <li>
+              <strong>Drop in what you have.</strong> A logo, a few photos, notes, a PDF. Messy is fine.
+            </li>
+            <li>
+              <strong>Check four things.</strong> Your logo, colors, fonts and what you want to make. Specs reads your files while you do.
+            </li>
+            <li>
+              <strong>Get pieces you can trust.</strong> Every word comes from your files or your brief, and every check is shown.
+            </li>
+          </ol>
+          <p className="muted small">About 3 minutes. Specs is in beta, so a piece can miss; when one does, it says so.</p>
+          <div className="card welcome-start">
+            {generation === "open" ? (
+              <>
+                <p className="muted small">A quick check that you&rsquo;re a person, then you can start.</p>
+                <Turnstile siteKey={siteKey} onToken={onToken} />
+                <button onClick={start} disabled={!token || !!busy}>
+                  Start
+                </button>
+              </>
+            ) : (
+              <p className="muted">{STATE_TEXT[generation] ?? "Checking…"}</p>
+            )}
+          </div>
+        </section>
       )}
 
-      {sessionId && !started && (
-        <StepRail stage={stage} onStartOver={startOver} reading={stage !== "photos" ? { done: photoReads.filter((u) => reads[u.id]?.status === "done").length, total: photoReads.length } : undefined} />
-      )}
       {sessionId && stage === "photos" && (
+        <StepShell stage="photos" onStartOver={startOver}>
         <PhotosStep
           logo={logo}
           photos={photos}
@@ -481,8 +525,6 @@ export default function BuildKit({ siteKey }: { siteKey: string }) {
           blocked={tooLong}
           hasWords={!!(docs.length || pdf || pasted.trim() || note.trim())}
           onLogo={(f) => (setLogo(f), setKeepBox(false))}
-          keepBox={keepBox}
-          onKeepBox={setKeepBox}
           onPhotos={setPhotos}
           onHeroes={setHeroes}
           onError={setError}
@@ -564,20 +606,60 @@ export default function BuildKit({ siteKey }: { siteKey: string }) {
           </p>
 
         </PhotosStep>
+        </StepShell>
       )}
-      {sessionId && stage === "colors" && <ColorsStep sources={colorSources} fromNotes={notes.hexes} busy={!!busy} onDone={submitColors} />}
+      {sessionId && stage === "logo" && (
+        <StepShell stage="logo" onBack={back("photos")} onStartOver={startOver}>
+          {logo ? (
+            <LogoStep logo={logo} photo={heroPhoto} keepBox={keepBox} busy={!!busy} onKeepBox={setKeepBox} onDone={submitLogo} />
+          ) : (
+            <div className="card">
+              <p>The page reloaded, so pick your logo file once more.</p>
+              <input type="file" accept="image/png,image/jpeg,image/webp,image/svg+xml" onChange={(e) => setLogo(e.target.files?.[0] ?? null)} />
+              <button type="button" className="quiet" onClick={() => sessionId && (setStage(sessionId, "colors"), draftEarly(sessionId))}>
+                Skip the logo
+              </button>
+            </div>
+          )}
+        </StepShell>
+      )}
+      {sessionId && stage === "colors" && (
+        <StepShell stage="colors" onBack={hasLogo && logo ? back("logo") : back("photos")} onStartOver={startOver} reading={readingNow}>
+          <ColorsStep sources={colorSources} fromNotes={notes.hexes} busy={!!busy} onDone={submitColors} />
+        </StepShell>
+      )}
       {sessionId && stage === "fonts" && (
-        <FontsStep
-          colors={{ bg: roleHex("background") ?? "#F5F3EF", text: roleHex("text") ?? "#141414", head: roleHex("headings") ?? roleHex("text") ?? "#141414", accent: roleHex("accent") ?? null }}
-          name=""
-          uploaded={uploadedFonts}
-          fromNotes={{ heading: notes.heading, body: notes.body, unknown: notes.unknownFonts }}
-          busy={!!busy}
-          onUpload={uploadFonts}
-          onDone={submitFonts}
-        />
+        <StepShell stage="fonts" onBack={back("colors")} onStartOver={startOver} reading={readingNow}>
+          <FontsStep
+            colors={{ bg: roleHex("background") ?? "#F5F3EF", text: roleHex("text") ?? "#141414", head: roleHex("headings") ?? roleHex("text") ?? "#141414", accent: roleHex("accent") ?? null }}
+            name=""
+            uploaded={uploadedFonts}
+            fromNotes={{ heading: notes.heading, body: notes.body, unknown: notes.unknownFonts }}
+            busy={!!busy}
+            onUpload={uploadFonts}
+            onDone={submitFonts}
+          />
+        </StepShell>
       )}
-      {sessionId && stage === "references" && <ReferencesStep sessionId={sessionId} onBack={() => setStage(sessionId, "fonts")} onDone={buildKit} />}
+      {sessionId && stage === "references" && (
+        <StepShell stage="references" onBack={back("fonts")} onStartOver={startOver} reading={readingNow}>
+          <ReferencesStep
+            sessionId={sessionId}
+            onDone={() => {
+              setStage(sessionId, "brief");
+              void buildKit();
+            }}
+          />
+        </StepShell>
+      )}
+      {sessionId && stage === "brief" && (
+        <StepShell stage="brief" onBack={back("references")} onStartOver={startOver} reading={readingNow}>
+          <BriefForm brief={brief} onChange={setBrief} onSubmit={() => setStage(sessionId, "made")} submitLabel="Make it" />
+          <button type="button" className="quiet" onClick={() => (setBrief(EMPTY_BRIEF), setStage(sessionId, "made"))}>
+            Skip for now and see my kit
+          </button>
+        </StepShell>
+      )}
 
       {busy && <Working kind="reading" lead={busy} />}
       {error && <p className="error">{error}</p>}
@@ -589,11 +671,11 @@ export default function BuildKit({ siteKey }: { siteKey: string }) {
         </div>
       )}
 
-      {started && (
-        <>
+      {sessionId && stage === "made" && (
+        <section className="made step-shell">
           <div className="reveal-head">
             <h2 className="reveal-title">
-              {name ? `Here's ${name},` : "Here's your brand,"} <span>as your files describe it.</span>
+              {draftingDone ? (name ? `${name},` : "Your brand,") : "Putting your kit together."} <span>{draftingDone ? "made from your own files." : "Your pieces start the moment it's ready."}</span>
             </h2>
             <StartOver onConfirm={startOver} />
           </div>
@@ -607,68 +689,40 @@ export default function BuildKit({ siteKey }: { siteKey: string }) {
               draftTotal={targetIds.length}
             />
           )}
-          <div className="reveal">
-          <aside className="card reveal-files">
-          <p className="eyebrow">Your materials</p>
-          <div className="uploads">
-            {uploads.map((u) => (
-              <div className="upload-row" key={u.id}>
-                <div>
-                  <strong>{u.label}</strong> <span className="muted">· {KIND_NAME[u.kind]}</span>
-                  {u.colors && u.colors.length > 0 && (
-                    <div className="swatches" title="Colors sampled from the pixels">
-                      {u.colors.map((c) => (
-                        <span key={c.hex} className="swatch" style={{ background: c.hex }} title={`${c.hex} · ${Math.round(c.share * 100)}%`} />
-                      ))}
-                    </div>
-                  )}
-                  {evidence[u.id] && <p className="muted small">{evidence[u.id]!.summary}</p>}
-                  {failures[u.id] && <p className="error small">{failures[u.id]}</p>}
-                </div>
-                {u.kind === "font" ? <span className="status done">Used in posts</span> : <span className={`status ${reads[u.id]?.status ?? "waiting"}`}>{statusText(reads[u.id])}</span>}
-              </div>
-            ))}
-          </div>
-          </aside>
-          <BrandBoard chunks={intakeChunks} targets={targets} />
-          </div>
-          <details className="card kit-details">
-          <summary>See every kit item and where it came from</summary>
-          <p className="muted">Each item shows the upload it came from. Edit or delete anything that&rsquo;s wrong.</p>
-          {[...EXTRACT_CHUNKS, { id: "conflicts" as const, title: "Where your uploads disagree" }].map((c) => (
-            <ChunkCard
-              key={c.id}
-              title={c.title}
-              state={targets[c.id]}
-              record={chunks[c.id]}
-              failure={failures[c.id]}
-              onRetry={sessionId ? () => draftOne(sessionId, c.id) : undefined}
-              onEdit={(i, v) => edit(c.id, i, v)}
-            />
-          ))}
-          <p className="muted small">Uploads cited: {Object.values(labelOf).join(", ")}</p>
-          </details>
-          {sessionId && draftingDone && (
+          {draftingDone && <MakePosts sessionId={sessionId} kitVersion={kitVersion} initialBrief={brief.goal.trim() ? brief : null} />}
+          {draftingDone && (
+            <details className="card kit-details">
+              <summary>See every kit item and where it came from</summary>
+              <p className="muted">Each item shows the upload it came from. Edit or delete anything that&rsquo;s wrong.</p>
+              {[...EXTRACT_CHUNKS, { id: "conflicts" as const, title: "Where your uploads disagree" }].map((c) => (
+                <ChunkCard
+                  key={c.id}
+                  title={c.title}
+                  state={targets[c.id]}
+                  record={chunks[c.id]}
+                  failure={failures[c.id]}
+                  onRetry={() => draftOne(sessionId, c.id)}
+                  onEdit={(i, v) => edit(c.id, i, v)}
+                />
+              ))}
+              <p className="muted small">Uploads cited: {Object.values(labelOf).join(", ")}</p>
+            </details>
+          )}
+          {draftingDone && (
             <Intake
               sessionId={sessionId}
-              chunks={intakeChunks} onKitChanged={() => {
+              chunks={intakeChunks}
+              chatOnly
+              onKitChanged={() => {
                 setKitVersion((v) => v + 1);
                 return loadKit(sessionId).catch(() => {});
               }}
             />
           )}
-          {sessionId && draftingDone && <MakePosts sessionId={sessionId} kitVersion={kitVersion} />}
-        </>
+        </section>
       )}
     </>
   );
-}
-
-function statusText(s?: CallState) {
-  if (!s) return "Waiting";
-  if (s.status === "running") return "Reading…";
-  if (s.status === "done") return "Read";
-  return s.attempts >= LIMITS.extractAttempts ? "Couldn't read" : "Failed";
 }
 
 function ChunkCard(props: {

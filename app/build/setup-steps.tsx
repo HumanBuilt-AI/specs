@@ -9,14 +9,21 @@ import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { PALETTE_ROLES, ROLE_TEXT, contrastOf, paletteCandidates, suggestPalette, typedHexes, type Candidate, type ColorSource, type PaletteRole } from "../../core/picks.ts";
 import { googleFamilies, googleFont, googleFontsHref } from "../../core/fonts.ts";
 import { LIMITS } from "../../core/limits.ts";
-import { LOGO_ACCEPT, isSvg, logoProblem, prepareImage } from "../lib/images.ts";
+import { LOGO_ACCEPT, canvasReadsTrue, isSvg, logoProblem, prepareImage } from "../lib/images.ts";
 
-export type SetupStage = "photos" | "colors" | "fonts" | "references" | "built";
-export const SETUP_STEPS: { id: Exclude<SetupStage, "built">; name: string }[] = [
-  { id: "photos", name: "Your files" },
-  { id: "colors", name: "Colors" },
-  { id: "fonts", name: "Fonts" },
-  { id: "references", name: "References" },
+/**
+ * The build flow, one screen at a time (Scott, Dec 6: "single page steps with strong
+ * interstitials", not one long page). "made" is the results screen; "built" is the old name
+ * for it, kept so a tab from before still restores.
+ */
+export type SetupStage = "photos" | "logo" | "colors" | "fonts" | "references" | "brief" | "made";
+export const SETUP_STEPS: { id: Exclude<SetupStage, "made">; name: string; why: string }[] = [
+  { id: "photos", name: "Your files", why: "The more Specs reads, the less it guesses. It starts reading the moment you continue." },
+  { id: "logo", name: "Logo", why: "This exact file goes on everything you make. Specs never redraws it." },
+  { id: "colors", name: "Colors", why: "These are the only colors your pieces will use." },
+  { id: "fonts", name: "Fonts", why: "Every word Specs sets is set in these." },
+  { id: "references", name: "References", why: "Optional. Specs borrows their texture and print, never their words or logos." },
+  { id: "brief", name: "The brief", why: "Specs only uses facts you give it here or in your files. Nothing is made up." },
 ];
 
 /** Same name and size: the same file dropped twice. */
@@ -46,24 +53,42 @@ export function StartOver({ onConfirm }: { onConfirm: () => void }) {
   );
 }
 
-export function StepRail({ stage, reading, onStartOver }: { stage: SetupStage; reading?: { done: number; total: number }; onStartOver?: () => void }) {
-  const at = SETUP_STEPS.findIndex((s) => s.id === stage);
+/**
+ * One step on its own screen: a progress bar, which step this is and why it matters, the step
+ * itself, then Back. Each step slides in when it opens (keyed by the stage).
+ */
+export function StepShell(props: { stage: Exclude<SetupStage, "made">; onBack?: () => void; onStartOver: () => void; reading?: { done: number; total: number }; children: ReactNode }) {
+  const at = SETUP_STEPS.findIndex((s) => s.id === props.stage);
+  const step = SETUP_STEPS[at]!;
+  const { reading } = props;
   return (
-    <div className="step-rail" aria-label="Steps">
-      <ol>
-        {SETUP_STEPS.map((s, i) => (
-          <li key={s.id} className={i < at ? "done" : i === at ? "now" : ""} aria-current={i === at ? "step" : undefined}>
-            <span className="mono">{i + 1}</span> {s.name}
-          </li>
-        ))}
-      </ol>
-      {reading && reading.total > 0 && (
-        <p className="muted small step-reading">
-          {reading.done < reading.total ? `Reading your files in the background: ${reading.done} of ${reading.total}` : "Files read"}
+    <section className="step-shell" key={props.stage} aria-label={step.name}>
+      <div className="step-progress" role="progressbar" aria-valuemin={1} aria-valuemax={SETUP_STEPS.length} aria-valuenow={at + 1} aria-label={`Step ${at + 1} of ${SETUP_STEPS.length}`}>
+        <span style={{ width: `${((at + 1) / SETUP_STEPS.length) * 100}%` }} />
+      </div>
+      <div className="step-top">
+        <p className="eyebrow">
+          Step {at + 1} of {SETUP_STEPS.length} · {step.name}
         </p>
-      )}
-      {onStartOver && <StartOver onConfirm={onStartOver} />}
-    </div>
+        <StartOver onConfirm={props.onStartOver} />
+      </div>
+      <p className="step-why">{step.why}</p>
+      {props.children}
+      <div className="step-foot">
+        {props.onBack ? (
+          <button type="button" className="quiet" onClick={props.onBack}>
+            ← Back
+          </button>
+        ) : (
+          <span />
+        )}
+        {reading && reading.total > 0 && (
+          <p className="muted small step-reading">
+            {reading.done < reading.total ? `Reading your files in the background: ${reading.done} of ${reading.total}` : "Files read"}
+          </p>
+        )}
+      </div>
+    </section>
   );
 }
 
@@ -77,9 +102,6 @@ export function PhotosStep(props: {
   onUrl: (u: string) => void;
   busy: boolean;
   onLogo: (f: File | null) => void;
-  /** Keep the logo's own background box (by default code clears a flat one: core/logo-background.ts). */
-  keepBox: boolean;
-  onKeepBox: (keep: boolean) => void;
   onPhotos: (f: File[]) => void;
   onHeroes: (h: number[]) => void;
   onError: (m: string | null) => void;
@@ -94,26 +116,8 @@ export function PhotosStep(props: {
   const { logo, photos, heroes, busy } = props;
   const [dragging, setDragging] = useState(false);
   const thumbs = useMemo(() => photos.map((p) => URL.createObjectURL(p)), [photos]);
-  // The logo tile shows the logo as posts will get it: on a checkerboard, its box cleared unless kept.
-  const [logoThumb, setLogoThumb] = useState<{ url: string; boxed: boolean } | null>(null);
-  useEffect(() => {
-    if (!logo) return setLogoThumb(null);
-    let live = true, url: string | null = null;
-    void prepareImage(logo, "logo", { keepBox: props.keepBox })
-      .catch(() => ({ file: logo, cleared: false as boolean | undefined }))
-      .then((r) => {
-        if (!live) return;
-        url = URL.createObjectURL(r.file);
-        setLogoThumb({ url, boxed: !!r.cleared });
-      });
-    return () => {
-      live = false;
-      if (url) URL.revokeObjectURL(url);
-    };
-  }, [logo, props.keepBox]);
-  const [hadBox, setHadBox] = useState(false);
-  useEffect(() => setHadBox(false), [logo]);
-  useEffect(() => void (logoThumb?.boxed && setHadBox(true)), [logoThumb]);
+  const logoThumb = useMemo(() => (logo ? URL.createObjectURL(logo) : null), [logo]);
+  useEffect(() => () => void (logoThumb && URL.revokeObjectURL(logoThumb)), [logoThumb]);
   useEffect(() => () => thumbs.forEach(URL.revokeObjectURL), [thumbs]);
 
   function take(files: File[]) {
@@ -170,18 +174,13 @@ export function PhotosStep(props: {
         <div className="photo-grid">
           {logo && (
             <figure className="photo-tile logo-tile">
-              {logoThumb && <img src={logoThumb.url} alt="" className={props.keepBox ? "" : "on-checker"} />}
+              {logoThumb && <img src={logoThumb} alt="" />}
               <figcaption>
                 <span className="mono">Logo</span>
                 <button type="button" className="quiet" onClick={() => props.onLogo(null)} aria-label={`Remove ${logo.name}`}>
                   Remove
                 </button>
               </figcaption>
-              {hadBox && (
-                <label className="logo-box small">
-                  <input type="checkbox" checked={props.keepBox} onChange={(e) => props.onKeepBox(e.target.checked)} /> Keep its background
-                </label>
-              )}
             </figure>
           )}
           {photos.map((p, i) => (
@@ -215,14 +214,90 @@ export function PhotosStep(props: {
 
       <div className="step-actions">
         <button onClick={props.onNext} disabled={busy || props.blocked}>
-          {logo || photos.length || props.url.trim() || props.hasWords ? "Next: colors" : "Skip: I have nothing yet"}
+          {logo || photos.length || props.url.trim() || props.hasWords ? "Continue" : "Skip: I have nothing yet"}
         </button>
       </div>
     </div>
   );
 }
 
-// ---------- 2. colors ----------
+// ---------- 2. logo ----------
+
+const LOGO_GROUNDS = [
+  { name: "Light paper", bg: "#F5F3EF" },
+  { name: "Dark", bg: "#161616" },
+] as const;
+
+/**
+ * The logo as every piece will get it, on light paper, on dark and on the owner's lead photo. A
+ * flat box around it is cleared in code (core/logo-background.ts), so this is where the owner sees
+ * that happen, and can keep the box if it's part of the mark (Scott, Dec 6).
+ */
+export function LogoStep(props: { logo: File; photo: File | null; keepBox: boolean; busy: boolean; onKeepBox: (keep: boolean) => void; onDone: () => void }) {
+  const { logo, keepBox } = props;
+  const [shown, setShown] = useState<{ url: string; cleared: boolean } | null>(null);
+  const [hadBox, setHadBox] = useState(false);
+  useEffect(() => {
+    let live = true, url: string | null = null;
+    void prepareImage(logo, "logo", { keepBox })
+      .catch(() => ({ file: logo, cleared: false as boolean | undefined }))
+      .then((r) => {
+        if (!live) return;
+        url = URL.createObjectURL(r.file);
+        setShown({ url, cleared: !!r.cleared });
+        if (r.cleared) setHadBox(true);
+      });
+    return () => {
+      live = false;
+      if (url) URL.revokeObjectURL(url);
+    };
+  }, [logo, keepBox]);
+  const photoUrl = useMemo(() => (props.photo ? URL.createObjectURL(props.photo) : null), [props.photo]);
+  useEffect(() => () => void (photoUrl && URL.revokeObjectURL(photoUrl)), [photoUrl]);
+
+  return (
+    <div className="card setup-step">
+      <h2 className="step-title">
+        Your logo. <span>Exactly as you made it.</span>
+      </h2>
+      <div className="logo-grounds">
+        {LOGO_GROUNDS.map((g) => (
+          <figure key={g.name} className="logo-ground" style={{ background: g.bg }}>
+            {shown && <img src={shown.url} alt="" />}
+            <figcaption className="mono small">{g.name}</figcaption>
+          </figure>
+        ))}
+        {photoUrl && (
+          <figure className="logo-ground on-photo" style={{ backgroundImage: `url(${photoUrl})` }}>
+            {shown && <img src={shown.url} alt="" />}
+            <figcaption className="mono small">Your photo</figcaption>
+          </figure>
+        )}
+      </div>
+      {hadBox ? (
+        <>
+          <p className="muted small">Your file had a solid background behind the logo, so Specs took it out. Everything else stays exactly as you drew it.</p>
+          <label className="logo-keep">
+            <input type="checkbox" checked={keepBox} onChange={(e) => props.onKeepBox(e.target.checked)} /> Keep the background: it&rsquo;s part of my logo
+          </label>
+        </>
+      ) : shown && !keepBox && !canvasReadsTrue() ? (
+        <p className="notice small">
+          This browser blurs image data for privacy, so Specs can&rsquo;t take a solid background out of your logo here. If you see a box behind it, use a PNG with a transparent background or an SVG, or open Specs in Chrome.
+        </p>
+      ) : (
+        <p className="muted small">Code places this file on every piece, sized and checked. The painter never draws it, so it can&rsquo;t come back misspelled.</p>
+      )}
+      <div className="step-actions">
+        <button onClick={props.onDone} disabled={props.busy || !shown}>
+          Use this logo
+        </button>
+      </div>
+    </div>
+  );
+}
+
+// ---------- 3. colors ----------
 
 type Slot = { role: PaletteRole; hex: string | null };
 const ink = (hex: string) => (contrastOf(hex, "#141414") >= contrastOf(hex, "#FFFFFF") ? "#141414" : "#FFFFFF");

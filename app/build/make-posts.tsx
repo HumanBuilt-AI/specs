@@ -5,14 +5,14 @@
 // from the kit (plan, then write), then paints it (app/build/poster-card.tsx follows the job). Every
 // output is painted the same way; the instant HTML post and "Make it bolder" are gone. A post type
 // is optional.
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { LIMITS, POST_INTENTS, charCount, type PostIntent } from "../../core/limits.ts";
 import { buildComposedPage, TEXT_SLOTS, type TextSlot } from "../../core/compose.ts";
 import { OUTPUTS, OUTPUT_FORMATS, type OutputFormat } from "../../core/outputs.ts";
 import type { TemplateId } from "../../core/templates.ts";
 import { call, callAgainIfDropped, isDropped } from "../lib/api.ts";
 import { withFontFiles } from "../lib/fonts.ts";
-import { logoDataUrl, useLogoFor } from "../lib/logo.ts";
+import { clearBox, logoDataUrl, useLogoFor } from "../lib/logo.ts";
 import { KitDownload } from "../ui/KitDownload.tsx";
 import { Working } from "../ui/working.tsx";
 import { PosterCard } from "./poster-card.tsx";
@@ -46,17 +46,76 @@ const tokenHex = (css: string, name: string) => css.match(new RegExp(`--${name}:
 const INTENT_LABEL: Record<PostIntent, string> = { promo: "Promo", announcement: "Announcement", event: "Event", testimonial: "Testimonial", tip: "Tip" };
 const messageOf = (e: unknown) => (isDropped(e) ? "The connection dropped before this came back. Try making it again." : e instanceof Error ? e.message : "Something went wrong.");
 
-export default function MakePosts({ sessionId, kitVersion = 0 }: { sessionId: string; kitVersion?: number }) {
+/** What to make and what it's for: the brief step, and "Make another" on the results screen. */
+export type Brief = { format: OutputFormat; goal: string; details: string; intent: PostIntent | null };
+export const EMPTY_BRIEF: Brief = { format: "poster", goal: "", details: "", intent: null };
+export const briefTooLong = (b: Brief) => charCount(b.goal) > LIMITS.messageChars || charCount(b.details) > LIMITS.messageChars;
+/** The owner kept their logo's background box on the Logo step (core/logo-background.ts). */
+export const keepBoxKey = (sid: string) => `specs.keepBox.${sid}`;
+
+export function BriefForm(props: { brief: Brief; onChange: (b: Brief) => void; onSubmit: () => void; busy?: boolean; left?: number; submitLabel?: string }) {
+  const { brief: b, onChange } = props;
+  const set = (change: Partial<Brief>) => onChange({ ...b, ...change });
+  const left = props.left ?? LIMITS.postersPerSession;
+  return (
+    <form
+      className="card make-brief setup-step"
+      onSubmit={(e) => {
+        e.preventDefault();
+        props.onSubmit();
+      }}
+    >
+      <h2 className="step-title">
+        What are we making? <span>And what is it for?</span>
+      </h2>
+      <div className="output-picker" role="radiogroup" aria-label="What to make">
+        {OUTPUT_FORMATS.map((f) => (
+          <button key={f} type="button" role="radio" aria-checked={b.format === f} className="output-choice" onClick={() => set({ format: f })}>
+            <span className="output-thumb" style={{ aspectRatio: OUTPUTS[f].css }} aria-hidden="true" />
+            <b>{OUTPUTS[f].label}</b>
+            <span className="muted small">{OUTPUTS[f].use}</span>
+          </button>
+        ))}
+      </div>
+      <label htmlFor="make-goal">What should it do?</label>
+      <input id="make-goal" value={b.goal} onChange={(e) => set({ goal: e.target.value })} placeholder="Get people to the holiday listening party" />
+      <label htmlFor="make-details">The true details</label>
+      <textarea id="make-details" value={b.details} onChange={(e) => set({ details: e.target.value })} placeholder="The date, the time, the offer. Only what's true." />
+      <span className="muted small">What kind of piece, if it helps (optional)</span>
+      <div className="c-seg c-seg-optional" role="radiogroup" aria-label="What kind of piece (optional)">
+        {POST_INTENTS.map((i) => (
+          <button key={i} type="button" role="radio" aria-checked={b.intent === i} onClick={() => set({ intent: b.intent === i ? null : i })}>
+            {INTENT_LABEL[i]}
+          </button>
+        ))}
+      </div>
+      <div className="c-row-between">
+        <span className="muted small">
+          {left} of {LIMITS.postersPerSession} left this visit
+        </span>
+        <button type="submit" aria-busy={props.busy} disabled={props.busy || !b.goal.trim() || briefTooLong(b) || left <= 0}>
+          {props.busy ? "Writing…" : (props.submitLabel ?? `Make the ${OUTPUTS[b.format].label.toLowerCase()}`)}
+        </button>
+      </div>
+    </form>
+  );
+}
+
+/**
+ * The results screen: the pieces being made and made, the kit to download, and "Make another".
+ * A brief from the brief step is made as soon as the kit is ready.
+ */
+export default function MakePosts({ sessionId, kitVersion = 0, initialBrief }: { sessionId: string; kitVersion?: number; initialBrief?: Brief | null }) {
   const [kit, setKit] = useState<Kit | null>(null);
   const [kitError, setKitError] = useState<string | null>(null);
   const [photos, setPhotos] = useState<Record<string, string>>({});
   const [logoRaw, setLogo] = useState<string | null>(null);
   // A logo that would vanish on the kit's background is shown as a knockout.
   const logo = useLogoFor(logoRaw, kit?.tokensCss);
-  const [format, setFormat] = useState<OutputFormat>("poster");
-  const [intent, setIntent] = useState<PostIntent | null>(null);
-  const [goal, setGoal] = useState("");
-  const [details, setDetails] = useState("");
+  const [brief, setBrief] = useState<Brief>(EMPTY_BRIEF);
+  const [showForm, setShowForm] = useState(!initialBrief);
+  const [ready, setReady] = useState(false);
+  const madeFirst = useRef(false);
   const [made, setMade] = useState<Made[]>([]);
   const [left, setLeft] = useState<number>(LIMITS.postersPerSession);
   const [busy, setBusy] = useState(false);
@@ -74,7 +133,17 @@ export default function MakePosts({ sessionId, kitVersion = 0 }: { sessionId: st
         if (res.ok) urls[p.file] = await dataUrl(await res.blob());
       }
       setPhotos(urls);
-      if (k.logoUploadId) setLogo(await logoDataUrl(sessionId, k.logoUploadId));
+      if (k.logoUploadId) {
+        // A second pass at clearing a flat box, right before the logo is placed: the upload's pass
+        // missed one on Scott's Dec 6 run, and kits from before it never had one.
+        let kept = false;
+        try {
+          kept = sessionStorage.getItem(keepBoxKey(sessionId)) === "1";
+        } catch {}
+        const d = await logoDataUrl(sessionId, k.logoUploadId);
+        setLogo(d && !kept ? await clearBox(d) : d);
+      }
+      setReady(true);
     } catch (e) {
       setKitError(messageOf(e));
     }
@@ -94,12 +163,22 @@ export default function MakePosts({ sessionId, kitVersion = 0 }: { sessionId: st
 
   const patch = (id: string, change: Partial<Made>) => setMade((ms) => ms.map((m) => (m.id === id ? { ...m, ...change } : m)));
 
-  async function make() {
+  // The brief from the brief step is made as soon as the kit, photos and logo are in.
+  useEffect(() => {
+    if (!ready || !initialBrief || madeFirst.current) return;
+    madeFirst.current = true;
+    void make(initialBrief);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [ready, initialBrief]);
+
+  async function make(b: Brief) {
     if (!kit) return;
     setBusy(true);
+    setShowForm(false);
     const tempId = crypto.randomUUID();
-    const brief = { goal: goal.trim(), details: details.trim() };
-    const chosen = format;
+    const brief = { goal: b.goal.trim(), details: b.details.trim() };
+    const chosen = b.format;
+    const intent = b.intent;
     setMade((ms) => [{ id: tempId, uid: tempId, format: chosen, goal: brief.goal, stage: "Writing the words from your kit…" }, ...ms]);
     let id = tempId;
     try {
@@ -113,8 +192,7 @@ export default function MakePosts({ sessionId, kitVersion = 0 }: { sessionId: st
       });
       id = planned.postId;
       setMade((ms) => ms.map((m) => (m.id === tempId ? { ...m, id } : m)));
-      setGoal("");
-      setDetails("");
+      setBrief(EMPTY_BRIEF);
       // Writing twice returns the first answer, so a dropped connection is simply tried again.
       const written = await callAgainIfDropped<{ template: TemplateId; photo: string | null; slots: Slots }>("/api/posts/write", { sessionId, postId: id });
       const photoSrc = written.photo ? (photos[written.photo] ?? null) : null;
@@ -127,12 +205,10 @@ export default function MakePosts({ sessionId, kitVersion = 0 }: { sessionId: st
     }
   }
 
-  const tooLong = charCount(goal) > LIMITS.messageChars || charCount(details) > LIMITS.messageChars;
-
   return (
     <section className="make-posts">
       <h2>
-        Make something. <span>Painted from your kit, every word checked.</span>
+        Your {made.length > 1 ? "pieces" : "piece"}. <span>Painted from your kit, every word checked.</span>
       </h2>
       {kitError && (
         <p className="error">
@@ -144,55 +220,6 @@ export default function MakePosts({ sessionId, kitVersion = 0 }: { sessionId: st
       )}
       {kit && (
         <>
-          <div className="card posts-kit">
-            <div>
-              <p className="eyebrow">Your brand kit</p>
-              <p>
-                {Object.keys(kit.files).length} files, ready to drop into any AI tool or hand to a freelancer. Everything below is made
-                from it.
-              </p>
-            </div>
-            <KitDownload slug={kit.businessName.toLowerCase().replace(/[^a-z0-9]+/g, "-").slice(0, 40) || "brand"} name={kit.businessName} files={kit.files} />
-          </div>
-
-          <form
-            className="card make-brief"
-            onSubmit={(e) => {
-              e.preventDefault();
-              void make();
-            }}
-          >
-            <div className="output-picker" role="radiogroup" aria-label="What to make">
-              {OUTPUT_FORMATS.map((f) => (
-                <button key={f} type="button" role="radio" aria-checked={format === f} className="output-choice" onClick={() => setFormat(f)}>
-                  <span className="output-thumb" style={{ aspectRatio: OUTPUTS[f].css }} aria-hidden="true" />
-                  <b>{OUTPUTS[f].label}</b>
-                  <span className="muted small">{OUTPUTS[f].use}</span>
-                </button>
-              ))}
-            </div>
-            <label htmlFor="make-goal">What should it do?</label>
-            <input id="make-goal" value={goal} onChange={(e) => setGoal(e.target.value)} placeholder="Get people to the holiday listening party" />
-            <label htmlFor="make-details">The true details</label>
-            <textarea id="make-details" value={details} onChange={(e) => setDetails(e.target.value)} placeholder="The date, the time, the offer. Only what's true." />
-            <span className="muted small">What kind of piece, if it helps (optional)</span>
-            <div className="c-seg c-seg-optional" role="radiogroup" aria-label="What kind of piece (optional)">
-              {POST_INTENTS.map((i) => (
-                <button key={i} type="button" role="radio" aria-checked={intent === i} onClick={() => setIntent(intent === i ? null : i)}>
-                  {INTENT_LABEL[i]}
-                </button>
-              ))}
-            </div>
-            <div className="c-row-between">
-              <span className="muted small">
-                {left} of {LIMITS.postersPerSession} left this visit
-              </span>
-              <button type="submit" aria-busy={busy} disabled={busy || !goal.trim() || tooLong || left <= 0}>
-                {busy ? "Writing…" : `Make the ${OUTPUTS[format].label.toLowerCase()}`}
-              </button>
-            </div>
-          </form>
-
           <div className="posts-grid">
             {made.map((m) => (
               <article key={m.uid} data-post-id={m.id} className="posts-item">
@@ -218,6 +245,30 @@ export default function MakePosts({ sessionId, kitVersion = 0 }: { sessionId: st
               </article>
             ))}
           </div>
+          {showForm ? (
+            <BriefForm brief={brief} onChange={setBrief} onSubmit={() => void make(brief)} busy={busy} left={left} />
+          ) : (
+            <div className="c-row-between make-another">
+              <span className="muted small">
+                {left} of {LIMITS.postersPerSession} left this visit
+              </span>
+              <button type="button" className="c-btn ghost" onClick={() => setShowForm(true)} disabled={busy || left <= 0}>
+                Make another
+              </button>
+            </div>
+          )}
+
+          <div className="card posts-kit">
+            <div>
+              <p className="eyebrow">Your brand kit</p>
+              <p>
+                {Object.keys(kit.files).length} files, ready to drop into any AI tool or hand to a freelancer. Everything above is made
+                from it.
+              </p>
+            </div>
+            <KitDownload slug={kit.businessName.toLowerCase().replace(/[^a-z0-9]+/g, "-").slice(0, 40) || "brand"} name={kit.businessName} files={kit.files} />
+          </div>
+
         </>
       )}
     </section>
