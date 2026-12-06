@@ -12,7 +12,7 @@ import type { Swatch } from "../../core/colors.ts";
 import { call, callPatiently, pool, sendForm, type ApiError } from "../lib/api.ts";
 import { prepareImage } from "../lib/images.ts";
 import { ReferencesStep } from "./references-step.tsx";
-import { ColorsStep, FontsStep, PhotosStep, StepRail, addFiles, sameFile, type SetupStage } from "./setup-steps.tsx";
+import { ColorsStep, FontsStep, PhotosStep, StartOver, StepRail, addFiles, sameFile, type SetupStage } from "./setup-steps.tsx";
 import { guessPurpose, notesPicks, type DocPurpose, type PaletteRole } from "../../core/picks.ts";
 import { Turnstile } from "../lib/turnstile.tsx";
 import Intake from "./intake.tsx";
@@ -149,7 +149,6 @@ export default function BuildKit({ siteKey }: { siteKey: string }) {
 
   /** This tab keeps its kit across reloads; starting over forgets it here and begins again. */
   function startOver() {
-    if (!window.confirm("Start a new kit? This one stays saved until it expires, but this tab will forget it.")) return;
     try {
       sessionStorage.removeItem(SESSION_KEY);
     } catch {}
@@ -469,7 +468,7 @@ export default function BuildKit({ siteKey }: { siteKey: string }) {
       )}
 
       {sessionId && !started && (
-        <StepRail stage={stage} reading={stage !== "photos" ? { done: photoReads.filter((u) => reads[u.id]?.status === "done").length, total: photoReads.length } : undefined} />
+        <StepRail stage={stage} onStartOver={startOver} reading={stage !== "photos" ? { done: photoReads.filter((u) => reads[u.id]?.status === "done").length, total: photoReads.length } : undefined} />
       )}
       {sessionId && stage === "photos" && (
         <PhotosStep
@@ -596,9 +595,7 @@ export default function BuildKit({ siteKey }: { siteKey: string }) {
             <h2 className="reveal-title">
               {name ? `Here's ${name},` : "Here's your brand,"} <span>as your files describe it.</span>
             </h2>
-            <button type="button" className="c-btn ghost" onClick={startOver} disabled={working}>
-              Start a new kit
-            </button>
+            <StartOver onConfirm={startOver} />
           </div>
           {!draftingDone && (
             <ReadingFinds

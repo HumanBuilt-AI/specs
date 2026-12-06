@@ -23,7 +23,30 @@ export const SETUP_STEPS: { id: Exclude<SetupStage, "built">; name: string }[] =
 export const sameFile = (a: File, b: File) => a.name === b.name && a.size === b.size;
 export const addFiles = (have: File[], more: File[], cap: number) => [...have, ...more.filter((f) => !have.some((h) => sameFile(h, f)))].slice(0, cap);
 
-export function StepRail({ stage, reading }: { stage: SetupStage; reading?: { done: number; total: number } }) {
+/**
+ * The tab keeps its kit across reloads, so a hard refresh lands back where the owner left off
+ * (Scott, Dec 6: "it seems stuck"). This is the way out, on every screen: two taps, no browser
+ * dialog, and never disabled while something is running.
+ */
+export function StartOver({ onConfirm }: { onConfirm: () => void }) {
+  const [asking, setAsking] = useState(false);
+  useEffect(() => {
+    if (!asking) return;
+    const t = setTimeout(() => setAsking(false), 4000);
+    return () => clearTimeout(t);
+  }, [asking]);
+  return asking ? (
+    <button type="button" className="c-btn ghost start-over asking" onClick={onConfirm}>
+      Yes, start a new kit
+    </button>
+  ) : (
+    <button type="button" className="c-btn ghost start-over" onClick={() => setAsking(true)}>
+      Start a new kit
+    </button>
+  );
+}
+
+export function StepRail({ stage, reading, onStartOver }: { stage: SetupStage; reading?: { done: number; total: number }; onStartOver?: () => void }) {
   const at = SETUP_STEPS.findIndex((s) => s.id === stage);
   return (
     <div className="step-rail" aria-label="Steps">
@@ -39,6 +62,7 @@ export function StepRail({ stage, reading }: { stage: SetupStage; reading?: { do
           {reading.done < reading.total ? `Reading your files in the background: ${reading.done} of ${reading.total}` : "Files read"}
         </p>
       )}
+      {onStartOver && <StartOver onConfirm={onStartOver} />}
     </div>
   );
 }

@@ -416,6 +416,7 @@ main.kitpage .kitpage-lede { max-width: 42rem; }
 
 /* ---------- the upload steps: photos, colors, fonts, words (Nov 26) ---------- */
 .step-rail { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--s2) var(--s4); margin-bottom: var(--s4); }
+.start-over.asking { color: var(--signal-ink); box-shadow: inset 0 0 0 1px var(--signal-ink); }
 .step-rail ol { list-style: none; margin: 0; padding: 0; display: flex; gap: var(--s2); flex-wrap: wrap; }
 .step-rail li { border-radius: var(--r-pill); padding: 6px 12px; font-size: 13px; color: var(--ink-2); background: var(--surface); transition: background 0.3s var(--ease), color 0.3s var(--ease); }
 .step-rail li .mono { font-size: 11px; margin-right: 4px; }
