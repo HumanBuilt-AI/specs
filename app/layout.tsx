@@ -32,6 +32,7 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
         <header className="topbar">
           <Link href="/" className="wordmark" aria-label="Specs home" data-nav="back">
             Specs<i aria-hidden="true" />
+            <span className="beta-pill">Beta</span>
           </Link>
           <nav>
             <Link href="/build">Build a kit</Link>

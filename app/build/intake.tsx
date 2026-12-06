@@ -29,7 +29,11 @@ type KitFiles = { tokensCss: string; wordmarkLines: string[]; fontsHref: string;
 
 const messageOf = (e: unknown) => (e as Error).message ?? "Something went wrong.";
 
-export default function Intake(props: { sessionId: string; chunks: IntakeChunks; onKitChanged: () => Promise<void> | void }) {
+/**
+ * chatOnly (Dec 6 flow): just the "Ask Specs" drawer on the results screen, closed until asked
+ * for. No planned calls are asked: prices and dates come from the brief step instead.
+ */
+export default function Intake(props: { sessionId: string; chunks: IntakeChunks; onKitChanged: () => Promise<void> | void; chatOnly?: boolean }) {
   return (
     <ToastProvider>
       <IntakeInner {...props} />
@@ -37,7 +41,7 @@ export default function Intake(props: { sessionId: string; chunks: IntakeChunks;
   );
 }
 
-function IntakeInner({ sessionId, chunks, onKitChanged }: { sessionId: string; chunks: IntakeChunks; onKitChanged: () => Promise<void> | void }) {
+function IntakeInner({ sessionId, chunks, onKitChanged, chatOnly = false }: { sessionId: string; chunks: IntakeChunks; onKitChanged: () => Promise<void> | void; chatOnly?: boolean }) {
   const [view, setView] = useState<View | null>(null);
   const [asking, setAsking] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -52,8 +56,8 @@ function IntakeInner({ sessionId, chunks, onKitChanged }: { sessionId: string; c
   const [chatOpen, setChatOpen] = useState(false);
   // Open beside the page on a wide screen; on a phone it waits as a tab until it's asked for.
   useEffect(() => {
-    if (window.matchMedia("(min-width: 1100px)").matches) setChatOpen(true);
-  }, []);
+    if (!chatOnly && window.matchMedia("(min-width: 1100px)").matches) setChatOpen(true);
+  }, [chatOnly]);
   const toast = useToast();
   const requested = useRef(new Set<string>());
 
@@ -105,7 +109,7 @@ function IntakeInner({ sessionId, chunks, onKitChanged }: { sessionId: string; c
       setView(v);
       await onKitChanged();
       void loadKit();
-      if (!v.done && !v.pending && !v.capped) await send({});
+      if (!chatOnly && !v.done && !v.pending && !v.capped) await send({});
     })();
     return () => {
       live = false;
@@ -186,6 +190,7 @@ function IntakeInner({ sessionId, chunks, onKitChanged }: { sessionId: string; c
     await after(await send({ undo: s.gap }), "Moved to your calls");
   }
 
+  if (!view && chatOnly) return null;
   if (!view) {
     return (
       <section className="intake">
@@ -260,6 +265,28 @@ function IntakeInner({ sessionId, chunks, onKitChanged }: { sessionId: string; c
   }
   const total = made + view.callsLeft;
   const pendingCall = pending?.call ? withPhotos(pending.call, photoUrls) : null;
+
+  const panel = (
+      <ChatPanel
+      open={chatOpen}
+      onOpen={setChatOpen}
+      chats={chats}
+      pending={isRequest ? pending : null}
+      sent={sentAsk}
+      busy={chatBusy}
+      error={chatError}
+      suggestions={suggestionsFor(chunks, kit)}
+      changesLeft={view.changesLeft ?? 1}
+      needLogo={!!view.needLogo && !kit?.logoUploadId}
+      hasLogo={!!kit?.logoUploadId}
+      draft={asked}
+      onDraft={setAsked}
+      onAsk={ask}
+      onAddLogo={addLogo}
+      renderCard={(t) => { const turn = t as Turn; return turn.call ? callCard(turn, withPhotos(turn.call, photoUrls), true) : null; }}
+    />
+  );
+  if (chatOnly) return panel;
 
   return (
     <section className="intake">
@@ -370,24 +397,7 @@ function IntakeInner({ sessionId, chunks, onKitChanged }: { sessionId: string; c
           <LivePost chunks={chunks} kit={kit} photoUrls={photoUrls} />
         </aside>
       </div>
-      <ChatPanel
-        open={chatOpen}
-        onOpen={setChatOpen}
-        chats={chats}
-        pending={isRequest ? pending : null}
-        sent={sentAsk}
-        busy={chatBusy}
-        error={chatError}
-        suggestions={suggestionsFor(chunks, kit)}
-        changesLeft={view.changesLeft ?? 1}
-        needLogo={!!view.needLogo && !kit?.logoUploadId}
-        hasLogo={!!kit?.logoUploadId}
-        draft={asked}
-        onDraft={setAsked}
-        onAsk={ask}
-        onAddLogo={addLogo}
-        renderCard={(t) => { const turn = t as Turn; return turn.call ? callCard(turn, withPhotos(turn.call, photoUrls), true) : null; }}
-      />
+      {panel}
     </section>
   );
 }

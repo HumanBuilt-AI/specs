@@ -31,6 +31,34 @@ function sample(bitmap: ImageBitmap): Swatch[] {
   return dominantColors(ctx.getImageData(0, 0, w, h).data, 6).filter((s) => s.share >= 0.03);
 }
 
+let readsTrue: boolean | null = null;
+/**
+ * Whether this browser hands back the exact pixels drawn on a canvas. Some don't (Safari's
+ * fingerprinting protection, some privacy add-ons add noise), and then Specs can't find a logo's
+ * flat background, so the Logo step says so instead of failing quietly.
+ */
+export function canvasReadsTrue(): boolean {
+  if (readsTrue !== null) return readsTrue;
+  try {
+    const c = document.createElement("canvas");
+    c.width = c.height = 16;
+    const x = c.getContext("2d", { willReadFrequently: true })!;
+    x.fillStyle = "#F7F2EA";
+    x.fillRect(0, 0, 16, 16);
+    const d = x.getImageData(0, 0, 16, 16).data;
+    readsTrue = true;
+    for (let i = 0; i < d.length; i += 4) {
+      if (d[i] !== 0xf7 || d[i + 1] !== 0xf2 || d[i + 2] !== 0xea || d[i + 3] !== 255) {
+        readsTrue = false;
+        break;
+      }
+    }
+  } catch {
+    readsTrue = false;
+  }
+  return readsTrue;
+}
+
 /** Logo formats people commonly have, and what to do with the ones a browser can't open. */
 export const LOGO_ACCEPT = "image/png,image/svg+xml,.svg,image/jpeg,image/webp,image/gif,image/avif,image/heic,image/heif,.heic,.heif";
 const DESIGN_FILE = /\.(ai|eps|psd|sketch|fig|xd|indd|cdr|pdf)$/i;
