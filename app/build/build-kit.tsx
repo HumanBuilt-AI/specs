@@ -12,7 +12,7 @@ import type { Swatch } from "../../core/colors.ts";
 import { call, callPatiently, pool, sendForm, type ApiError } from "../lib/api.ts";
 import { prepareImage } from "../lib/images.ts";
 import { ReferencesStep } from "./references-step.tsx";
-import { ColorsStep, FontsStep, PhotosStep, StepRail, addFiles, sameFile, type SetupStage } from "./setup-steps.tsx";
+import { ColorsStep, FontsStep, PhotosStep, StartOver, StepRail, addFiles, sameFile, type SetupStage } from "./setup-steps.tsx";
 import { guessPurpose, notesPicks, type DocPurpose, type PaletteRole } from "../../core/picks.ts";
 import { Turnstile } from "../lib/turnstile.tsx";
 import Intake from "./intake.tsx";
@@ -66,6 +66,7 @@ export default function BuildKit({ siteKey }: { siteKey: string }) {
   // The form.
   const [photos, setPhotos] = useState<File[]>([]);
   const [logo, setLogo] = useState<File | null>(null);
+  const [keepBox, setKeepBox] = useState(false);
   const [pdf, setPdf] = useState<File | null>(null);
   const [docs, setDocs] = useState<File[]>([]);
   const [purposes, setPurposes] = useState<Record<string, DocPurpose>>({});
@@ -148,7 +149,6 @@ export default function BuildKit({ siteKey }: { siteKey: string }) {
 
   /** This tab keeps its kit across reloads; starting over forgets it here and begins again. */
   function startOver() {
-    if (!window.confirm("Start a new kit? This one stays saved until it expires, but this tab will forget it.")) return;
     try {
       sessionStorage.removeItem(SESSION_KEY);
     } catch {}
@@ -203,8 +203,8 @@ export default function BuildKit({ siteKey }: { siteKey: string }) {
     }
   }
 
-  async function draftAll(sid: string, skipDone: Record<string, CallState>) {
-    const todo = [...EXTRACT_CHUNKS.map((c) => c.id as string), "conflicts"].filter((t) => skipDone[t]?.status !== "done");
+  async function draftAll(sid: string, skipDone: Record<string, CallState>, only?: (t: string) => boolean) {
+    const todo = [...EXTRACT_CHUNKS.map((c) => c.id as string), "conflicts"].filter((t) => skipDone[t]?.status !== "done" && (!only || only(t)));
     if (!todo.length) return;
     // The first call writes the evidence into the prompt cache; the rest read it at a tenth of the price.
     const [first, ...rest] = todo;
@@ -268,7 +268,7 @@ export default function BuildKit({ siteKey }: { siteKey: string }) {
     problems.push(...await each([...(logoFile ? [logoFile] : []), ...photos.filter((p) => p !== logoFile)], async (f) => {
       const kind = f === logoFile ? "logo" : "image";
       setBusy(kind === "logo" ? `Preparing ${f.name}…` : `Shrinking and uploading ${f.name}…`);
-      const { file, colors } = await prepareImage(f, kind);
+      const { file, colors } = await prepareImage(f, kind, { keepBox });
       const up = await sendUpload(sid, { kind, file, colors: JSON.stringify(colors) }, file);
       ids.set(f, up.id);
     }));
@@ -286,6 +286,7 @@ export default function BuildKit({ siteKey }: { siteKey: string }) {
     setBusy(null);
     if (problems.length) setError(problems.join(" "));
     setStage(sid, "colors");
+    draftEarly(sid);
   }
 
   async function submitColors(p: { role: PaletteRole; hex: string }[] | null) {
@@ -323,6 +324,26 @@ export default function BuildKit({ siteKey }: { siteKey: string }) {
     setStage(sessionId, "references");
   }
 
+  /**
+   * While the owner picks colors, fonts and references, the chunks those picks don't touch are
+   * drafted already, so "Build my kit" only waits for the rest (Scott's Dec 6 run sat ~70 s
+   * there). Picks land in visual-system (and conflicts weighs everything), so those two wait.
+   * Only when every read came back: a failed read is retried at build time, and chunks drafted
+   * before it would miss what it found.
+   */
+  const early = useRef<Promise<void> | null>(null);
+  const AFTER_PICKS = new Set(["visual-system", "conflicts"]);
+  function draftEarly(sid: string) {
+    early.current = (async () => {
+      await Promise.all(queue.current.jobs);
+      const kit = await call<Kit>("/api/kit", { sessionId: sid }).catch(() => null);
+      if (!kit) return;
+      const reads = kit.uploads.filter((u) => u.kind !== "font").map((u) => kit.extraction.reads[u.id]?.status);
+      if (!reads.length || reads.some((r) => r !== "done")) return;
+      await draftAll(sid, kit.extraction.targets, (t) => !AFTER_PICKS.has(t));
+    })().catch(() => {});
+  }
+
   /** The last step: everything went up at step 1, so wait for the reads and draft the kit. */
   async function buildKit() {
     if (!sessionId) return;
@@ -332,6 +353,7 @@ export default function BuildKit({ siteKey }: { siteKey: string }) {
     try {
       setStage(sid, "built");
       await Promise.all(queue.current.jobs);
+      await early.current;
       const all = await call<Kit>("/api/kit", { sessionId: sid }).then((k) => k.uploads).catch(() => uploads);
       if (all.some((u) => u.kind !== "font")) await readAndDraftSteps(sid, all, queue.current.tried);
       else setError("There's nothing to read yet. Add a photo, a file or a few words about the business.");
@@ -446,7 +468,7 @@ export default function BuildKit({ siteKey }: { siteKey: string }) {
       )}
 
       {sessionId && !started && (
-        <StepRail stage={stage} reading={stage !== "photos" ? { done: photoReads.filter((u) => reads[u.id]?.status === "done").length, total: photoReads.length } : undefined} />
+        <StepRail stage={stage} onStartOver={startOver} reading={stage !== "photos" ? { done: photoReads.filter((u) => reads[u.id]?.status === "done").length, total: photoReads.length } : undefined} />
       )}
       {sessionId && stage === "photos" && (
         <PhotosStep
@@ -458,7 +480,9 @@ export default function BuildKit({ siteKey }: { siteKey: string }) {
           busy={!!busy}
           blocked={tooLong}
           hasWords={!!(docs.length || pdf || pasted.trim() || note.trim())}
-          onLogo={setLogo}
+          onLogo={(f) => (setLogo(f), setKeepBox(false))}
+          keepBox={keepBox}
+          onKeepBox={setKeepBox}
           onPhotos={setPhotos}
           onHeroes={setHeroes}
           onError={setError}
@@ -571,9 +595,7 @@ export default function BuildKit({ siteKey }: { siteKey: string }) {
             <h2 className="reveal-title">
               {name ? `Here's ${name},` : "Here's your brand,"} <span>as your files describe it.</span>
             </h2>
-            <button type="button" className="c-btn ghost" onClick={startOver} disabled={working}>
-              Start a new kit
-            </button>
+            <StartOver onConfirm={startOver} />
           </div>
           {!draftingDone && (
             <ReadingFinds
