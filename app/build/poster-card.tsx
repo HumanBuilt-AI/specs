@@ -149,6 +149,16 @@ async function pngOf(page: string, aspect: "1:1" | "4:5"): Promise<string | null
   }
 }
 
+/** The box an output paints into, while it paints: a slow sheen sweeps across it, with the working line inset from the corner (Scott, Dec 14). */
+function PaintWait({ lead }: { lead: string }) {
+  return (
+    <div className="paint-wait">
+      <span className="paint-sheen" aria-hidden="true" />
+      <Working kind="making" lead={lead} />
+    </div>
+  );
+}
+
 export function PosterCard(props: {
   sessionId: string;
   postId: string;
@@ -367,9 +377,10 @@ export function PosterCard(props: {
     return (
       <figure className="poster-result">
         <div className="bold-thumb" style={shape} aria-busy={editing || undefined}>
-          {image ? <img src={image} alt={`Your ${label}, painted from your kit`} style={{ width: "100%", height: "100%", objectFit: "cover" }} /> : <Working kind="making" lead={`Loading your ${label}…`} />}
+          {image ? <img src={image} alt={`Your ${label}, painted from your kit`} style={{ width: "100%", height: "100%", objectFit: "cover" }} /> : <PaintWait lead={`Loading your ${label}…`} />}
           {editing && (
             <div className="poster-editing">
+              <span className="paint-sheen" aria-hidden="true" />
               <Working kind="making" lead="Making your change…" />
             </div>
           )}
@@ -461,7 +472,9 @@ export function PosterCard(props: {
   return (
     <figure className="poster-result">
       <div className="bold-thumb" style={shape} data-first-look={first ? "true" : undefined}>
-        {first ? <img src={first} alt={`A first look at your ${label}`} style={{ width: "100%", height: "100%", objectFit: "cover" }} /> : <Working kind="making" lead={lead} />}
+        {first ? <img src={first} alt={`A first look at your ${label}`} style={{ width: "100%", height: "100%", objectFit: "cover" }} /> : null}
+        {/* The final is still painting: the sheen keeps moving over the first look too. */}
+        {first ? <span className="paint-sheen" aria-hidden="true" /> : <PaintWait lead={lead} />}
       </div>
       <figcaption>
         <b>{first ? "First look" : Label}</b>
