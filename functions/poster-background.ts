@@ -10,6 +10,7 @@ const Trigger = z.strictObject({
   sessionId: z.string().min(1).max(64),
   postId: z.string().min(1).max(64),
   token: z.string().min(1).max(64),
+  kind: z.literal("edit").optional(),
 });
 
 export default async (req: Request) => {

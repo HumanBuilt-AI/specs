@@ -18,10 +18,11 @@ import { LOGO_ACCEPT, logoProblem, prepareImage } from "../lib/images.ts";
 import { logoDataUrl, useLogoFor } from "../lib/logo.ts";
 import { RenderCall } from "../ui/render.tsx";
 import { ChatPanel, suggestionsFor } from "./chat-panel.tsx";
+import { openPoster, sendPosterEdit } from "../lib/poster-focus.ts";
 import { Skeleton, ToastProvider, useToast } from "../ui/primitives.tsx";
 
 type Call = { component: ComponentName; props: Record<string, unknown> };
-type Turn = { id: string; about: string; say: string; call: Call | null; answer?: string; skipped?: boolean; asked?: string };
+type Turn = { id: string; about: string; say: string; call: Call | null; answer?: string; skipped?: boolean; asked?: string; poster?: boolean };
 type Settled = { gap: string; mode: "conflict" | "kept"; about: string; text: string; why: string };
 type View = { done: boolean; gapsLeft: number; callsLeft: number; turnsLeft: number; capped?: boolean; settled: Settled[]; turns: Turn[]; pending: string | null; changesLeft?: number; needLogo?: boolean };
 type Reply = { answer: unknown } | { text: string } | { skip: true };
@@ -144,7 +145,8 @@ function IntakeInner({ sessionId, chunks, onKitChanged, chatOnly = false }: { se
   }
 
   /** The owner asks about the kit, or for a change, in their own words; Specs answers, or brings the card that makes it. */
-  async function ask(text: string) {
+  /** `kitOnly`: the owner wants this as a rule for every post, even with a poster on screen. */
+  async function ask(text: string, kitOnly = false) {
     text = text.trim();
     if (!text || charCount(text) > LIMITS.messageChars || chatBusy) return;
     setSentAsk(text);
@@ -153,8 +155,12 @@ function IntakeInner({ sessionId, chunks, onKitChanged, chatOnly = false }: { se
     setChatError(null);
     setTyping(false);
     try {
-      const v = await call<View>("/api/intake", { sessionId, ask: text });
+      // A finished poster on screen: Specs may send the change to it instead of the kit.
+      const shown = kitOnly ? null : openPoster();
+      const v = await call<View>("/api/intake", { sessionId, ask: text, ...(shown ? { poster: shown.label } : {}) });
       setView(v);
+      const last = v.turns.at(-1);
+      if (shown && last?.poster && last.asked === text) sendPosterEdit(shown.postId, text);
       // Answered in words: the planned call that stepped aside comes straight back.
       if (!v.pending && !v.done && !v.capped) void send({});
     } catch (e) {
@@ -281,7 +287,8 @@ function IntakeInner({ sessionId, chunks, onKitChanged, chatOnly = false }: { se
       hasLogo={!!kit?.logoUploadId}
       draft={asked}
       onDraft={setAsked}
-      onAsk={ask}
+      onAsk={(t) => void ask(t)}
+      onAskKit={(t) => void ask(t, true)}
       onAddLogo={addLogo}
       renderCard={(t) => { const turn = t as Turn; return turn.call ? callCard(turn, withPhotos(turn.call, photoUrls), true) : null; }}
     />

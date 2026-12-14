@@ -142,6 +142,7 @@ export const ChangeTurnSchema = z.object({
   props: z.string().describe("The component's props as one JSON object; {} for none."),
   chunk: z.enum(EXTRACT_CHUNKS.map((c) => c.id) as [ExtractChunkId, ...ExtractChunkId[]]).describe("The kit chunk the answer is written into."),
   about: z.string().describe("What the owner asked for, in at most six words."),
+  target: z.enum(["kit", "poster"]).optional().describe("poster only for a change to the one open poster; otherwise kit."),
 });
 export type ChangeTurnOutput = z.infer<typeof ChangeTurnSchema>;
 
@@ -153,7 +154,7 @@ export function requestGap(id: string, chunk: ExtractChunkId, about: string, com
 
 export function changePrompt(
   promptText: string,
-  input: { chunks: IntakeChunks; transcript: Transcript; photos: string[]; sampled: { upload: string; colors: string[] }[]; fonts: readonly string[]; message: string; postsUse?: string },
+  input: { chunks: IntakeChunks; transcript: Transcript; photos: string[]; sampled: { upload: string; colors: string[] }[]; fonts: readonly string[]; message: string; postsUse?: string; openPoster?: string },
 ) {
   const d = asData;
   const summaries = EXTRACT_CHUNKS.map(({ id }) => {
@@ -170,6 +171,7 @@ export function changePrompt(
     colors: input.sampled.map((s) => `- ${d(s.upload)}: ${s.colors.join(", ")}`).join("\n") || "- no photos",
     fonts: input.fonts.join(", "),
     posts_use: input.postsUse ?? "- not built yet",
+    open_poster: input.openPoster ? `The owner has a finished, painted ${d(input.openPoster)} on screen, and can ask to change it.` : "None: no finished poster is on screen, so every change goes to the kit.",
     owner_message: d(input.message),
   });
 }

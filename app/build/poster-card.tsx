@@ -6,7 +6,13 @@
 // passes, and the final replaces it. Code trims the painting to the output's shape and sets the
 // owner's real logo in the logo spot. When nothing passed on a square, the server builds the
 // backup (a painted plate with no text) and this card sets the real type over it.
-import { useEffect, useState } from "react";
+//
+// A finished output takes changes in the owner's words (Dec 14): typed here or sent from Ask Specs
+// (app/lib/poster-focus.ts). Nano Banana 3 makes the change, it's checked like the painting, and a
+// change that passes becomes a new version; the owner can step back to any earlier one.
+import { useEffect, useRef, useState } from "react";
+import { clearOpenPoster, onPosterEdit, setOpenPoster } from "../lib/poster-focus.ts";
+import { LIMITS, charCount } from "../../core/limits.ts";
 import { call, type ApiError } from "../lib/api.ts";
 import { withPlate } from "../../core/print.ts";
 import { logoRect } from "../../core/poster.ts";
@@ -15,7 +21,8 @@ import { Working } from "../ui/working.tsx";
 import { Thumb } from "./bold-version.tsx";
 import { logoOnBackground } from "../lib/logo.ts";
 
-type Attempt = { n: number; quality?: "low" | "high"; pass: boolean; problems: string[]; masked?: boolean; model: string; seconds: number };
+type Attempt = { n: number; quality?: "low" | "high"; pass: boolean; problems: string[]; masked?: boolean; edit?: string; model: string; seconds: number };
+type Version = { attempt: number; mediaType: string; ask?: string };
 export type PosterB = { html: string; css: string; usesPhoto: boolean; rationale: { decision: string; choice: string; reason: string; cites: string[] }[]; plateMediaType: string };
 type Job = {
   status: "painting" | "checking" | "done" | "fallback" | "b_ready" | "failed";
@@ -24,7 +31,12 @@ type Job = {
   result?: { attempt: number; mediaType: string };
   firstLook?: { attempt: number; mediaType: string };
   /** The 11x17 poster's print copy (4K), served in parts. */
-  print?: { status: "working" | "ready" | "failed"; mediaType?: string; parts?: number };
+  print?: { status: "working" | "ready" | "failed"; attempt?: number; mediaType?: string; parts?: number };
+  /** The finished painting, then each change that passed. */
+  versions?: Version[];
+  /** The owner's latest change. */
+  edit?: { status: "working" | "done" | "failed"; ask: string; note?: string };
+  editsLeft?: number;
   b?: PosterB;
   error?: string;
 };
@@ -157,6 +169,11 @@ export function PosterCard(props: {
   const [job, setJob] = useState<Job | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [painted, setPainted] = useState<string | null>(null);
+  const [paintedAt, setPaintedAt] = useState<number | null>(null);
+  const [printAt, setPrintAt] = useState<number | null>(null);
+  const [change, setChange] = useState("");
+  const [editError, setEditError] = useState<string | null>(null);
+  const [editBusy, setEditBusy] = useState(false);
   const [image, setImage] = useState<string | null>(null);
   const [firstRaw, setFirstRaw] = useState<string | null>(null);
   const [first, setFirst] = useState<string | null>(null);
@@ -168,7 +185,7 @@ export function PosterCard(props: {
   // Follow the job. Browsers pause timers in a hidden tab, so coming back checks at once.
   useEffect(() => {
     // A done poster is still followed while its print copy is being made.
-    const printing = job?.status === "done" && job.print?.status === "working";
+    const printing = job?.status === "done" && (job.print?.status === "working" || job.edit?.status === "working");
     if (!job || (job.status === "done" && !printing) || job.status === "b_ready" || job.status === "failed") return;
     let stopped = false;
     const poll = async () => {
@@ -192,21 +209,52 @@ export function PosterCard(props: {
     };
   }, [job, sessionId, postId]);
 
-  // A painting passed: fetch it.
+  // A painting passed: fetch it (again whenever the version shown changes: a change passed, or the owner stepped back).
+  const shownAt = job?.status === "done" ? (job.result?.attempt ?? null) : null;
   useEffect(() => {
-    if (job?.status !== "done" || painted) return;
-    fetchDataUrl("/api/posters/image", { sessionId, postId }).then(setPainted, (e: Error) => setError(e.message));
-  }, [job, painted, sessionId, postId]);
+    if (shownAt == null || paintedAt === shownAt) return;
+    let live = true;
+    fetchDataUrl("/api/posters/image", { sessionId, postId }).then(
+      (d) => {
+        if (!live) return;
+        setPainted(d);
+        setPaintedAt(shownAt);
+      },
+      (e: Error) => live && setError(e.message),
+    );
+    return () => {
+      live = false;
+    };
+  }, [shownAt, paintedAt, sessionId, postId]);
   // The first look, as soon as it passed, while the final paints.
   useEffect(() => {
     if (!job?.firstLook || firstRaw || job.status === "done") return;
     fetchDataUrl("/api/posters/image", { sessionId, postId, which: "first" }).then(setFirstRaw, () => {});
   }, [job, firstRaw, sessionId, postId]);
   // The print copy, once it's made.
+  const printFor = job?.print?.status === "ready" ? (job.print.attempt ?? 0) : null;
   useEffect(() => {
-    if (job?.print?.status !== "ready" || printRaw) return;
+    if (printFor === printAt) return;
+    setPrintRaw(null);
+    setPrintFile(null);
+    setPrintAt(printFor);
+    if (printFor == null || !job?.print) return;
     fetchPrint(sessionId, postId, job.print.parts ?? 1, job.print.mediaType ?? "image/jpeg").then(setPrintRaw, () => {});
-  }, [job, printRaw, sessionId, postId]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [printFor, printAt, sessionId, postId]);
+
+  // A finished output is the one Ask Specs changes, and takes the changes sent to it.
+  const finished = job?.status === "done";
+  const changeRef = useRef<(ask: string) => void>(() => {});
+  useEffect(() => {
+    if (!finished) return;
+    setOpenPoster({ postId, label: OUTPUTS[format].label.toLowerCase() });
+    const off = onPosterEdit(postId, (ask) => changeRef.current(ask));
+    return () => {
+      off();
+      clearOpenPoster(postId);
+    };
+  }, [finished, postId, format]);
   useEffect(() => {
     let live = true;
     if (printRaw) void finish(printRaw, logo, format, look, "image/jpeg").then((x) => live && setPrintFile(x));
@@ -248,6 +296,31 @@ export function PosterCard(props: {
       .catch((e: Error) => setError(e.message));
   }, [job, page, pageForB, aspect, sessionId, postId]);
 
+  async function requestChange(ask: string) {
+    ask = ask.trim();
+    if (!ask || editBusy) return;
+    setEditBusy(true);
+    setEditError(null);
+    try {
+      setJob(await call<Job>("/api/posters/edit", { sessionId, postId, ask }));
+      setChange("");
+    } catch (e) {
+      setEditError((e as ApiError).message ?? "The change couldn't start.");
+    } finally {
+      setEditBusy(false);
+    }
+  }
+  changeRef.current = (ask) => void requestChange(ask);
+
+  async function showVersion(attempt: number) {
+    setEditError(null);
+    try {
+      setJob(await call<Job>("/api/posters/version", { sessionId, postId, attempt }));
+    } catch (e) {
+      setEditError((e as ApiError).message ?? "That version couldn't be shown.");
+    }
+  }
+
   async function start() {
     setError(null);
     try {
@@ -285,19 +358,27 @@ export function PosterCard(props: {
   const Label = OUTPUTS[format].label;
 
   if (job.status === "done") {
-    const repainted = job.attempts.some((a) => a.n >= 3);
+    const versions = job.versions ?? [];
+    const editing = job.edit?.status === "working";
+    const changed = versions.find((v) => v.attempt === job.result?.attempt)?.ask;
+    const repainted = job.attempts.some((a) => a.n >= 3 && !a.edit);
     const repairedInPlace = job.attempts.some((a) => a.n === job.result?.attempt && a.masked);
     const quickWon = job.result?.attempt === 1;
     return (
       <figure className="poster-result">
-        <div className="bold-thumb" style={shape}>
+        <div className="bold-thumb" style={shape} aria-busy={editing || undefined}>
           {image ? <img src={image} alt={`Your ${label}, painted from your kit`} style={{ width: "100%", height: "100%", objectFit: "cover" }} /> : <Working kind="making" lead={`Loading your ${label}…`} />}
+          {editing && (
+            <div className="poster-editing">
+              <Working kind="making" lead="Making your change…" />
+            </div>
+          )}
         </div>
         <figcaption>
           <b>Your {label}</b>
           <span className="muted small">
             Painted with an image model, with your real logo set on top. Every word and your photo were checked against the kit.
-            {quickWon ? " The detailed version missed a check, so this is the quick one." : repairedInPlace ? " The first painting missed a check, so just that part was repainted." : repainted ? " The first painting missed a check, so it was repainted." : ""}
+            {changed ? ` Changed as you asked: “${changed}”.` : quickWon ? " The detailed version missed a check, so this is the quick one." : repairedInPlace ? " The first painting missed a check, so just that part was repainted." : repainted ? " The first painting missed a check, so it was repainted." : ""}
           </span>
           {image && (
             <a className="c-btn" href={image} download={file}>
@@ -310,6 +391,46 @@ export function PosterCard(props: {
             </a>
           ) : job.print?.status === "working" ? (
             <span className="muted small">Making a print-size file, about half a minute…</span>
+          ) : null}
+          {versions.length > 1 && (
+            <div className="poster-versions" role="group" aria-label="Versions">
+              {versions.map((v, i) => (
+                <button key={v.attempt} type="button" className="chip" aria-pressed={v.attempt === job.result?.attempt} disabled={editing} title={v.ask ?? "As first painted"} onClick={() => void showVersion(v.attempt)}>
+                  {i === 0 ? "Original" : `Change ${i}`}
+                </button>
+              ))}
+            </div>
+          )}
+          {job.edit?.status === "failed" && job.edit.note && <span className="muted small">{job.edit.note}</span>}
+          {editError && <span className="error small">{editError}</span>}
+          {(job.editsLeft ?? 0) > 0 ? (
+            <form
+              className="poster-change"
+              onSubmit={(e) => {
+                e.preventDefault();
+                void requestChange(change);
+              }}
+            >
+              <label htmlFor={`change-${postId}`}>Change something on it</label>
+              <div>
+                <input
+                  id={`change-${postId}`}
+                  value={change}
+                  onChange={(e) => setChange(e.target.value)}
+                  placeholder="Make the headline bigger"
+                  disabled={editing || editBusy}
+                  autoComplete="off"
+                />
+                <button type="submit" className="c-btn" disabled={editing || editBusy || !change.trim() || charCount(change) > LIMITS.messageChars}>
+                  Change it
+                </button>
+              </div>
+              <span className="muted small">
+                {job.editsLeft} {job.editsLeft === 1 ? "change" : "changes"} left. Each one is checked like the painting; your words, logo spot and photo stay as approved.
+              </span>
+            </form>
+          ) : versions.length > 1 ? (
+            <span className="muted small">That&rsquo;s every change this {label} takes.</span>
           ) : null}
         </figcaption>
       </figure>

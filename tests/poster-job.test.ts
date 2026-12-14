@@ -5,7 +5,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { respond } from "../server/http.ts";
 import { startSession, createPost, writePost } from "../server/handlers.ts";
-import { startPoster, posterStatus, posterImage, posterPlate, type PosterTrigger } from "../server/poster.ts";
+import { startPoster, posterStatus, posterImage, posterPlate, editPoster, posterVersion, type PosterTrigger } from "../server/poster.ts";
 import { runPoster, type Paint, type Repair } from "../server/poster-run.ts";
 import { decodePng, encodePng } from "../server/png.ts";
 import { todaysSpend } from "../server/spend.ts";
@@ -213,7 +213,7 @@ test("a finished 11x17 poster gets a 4K print copy, served in parts; other outpu
   await start();
   const job = await status();
   assert.equal(job.status, "done");
-  assert.deepEqual(job.print, { status: "ready", mediaType: "image/jpeg", parts: 2, seconds: 18 });
+  assert.deepEqual(job.print, { status: "ready", attempt: 2, mediaType: "image/jpeg", parts: 2, seconds: 18 });
   assert.equal(sent.length, 1);
   assert.equal(sent[0]!.image, pngFor("final"), "the checked painting is what gets upscaled");
   const part = async (n: number) => run(() => posterImage(jsonReq("/api/posters/image", { sessionId, postId, which: "print", part: n }), deps));
@@ -233,7 +233,7 @@ test("a print copy that fails leaves the poster done", async () => {
   await start();
   const job = await status();
   assert.equal(job.status, "done");
-  assert.deepEqual(job.print, { status: "failed" });
+  assert.deepEqual(job.print, { status: "failed", attempt: 2 });
   assert.equal((await run(() => posterImage(jsonReq("/api/posters/image", { sessionId, postId, which: "print" }), deps))).status, 404);
 });
 
@@ -307,4 +307,130 @@ test("posters refuse to start without the painter's key", async () => {
   const { deps, sessionId, postId, starter } = await setup();
   const r = await run(() => startPoster(jsonReq("/api/posters/start", { sessionId, postId }), deps, starter, false));
   assert.equal(r.status, 503);
+});
+
+// ---------- the owner's changes to a finished poster (Nano Banana 3 edits, Dec 14) ----------
+
+/** A fake edit model: answers a PNG that ends with "edit<n>", and remembers what it was sent. */
+function fakeEditor(opts: { fail?: "expired" | "error"; id?: boolean } = {}) {
+  const calls: { previousId?: string; image: string; text: string }[] = [];
+  let n = 0;
+  const editImage: NonNullable<Repair["editImage"]> = async (o) => {
+    calls.push({ previousId: o.previousId, image: o.image.base64, text: o.text });
+    if (opts.fail === "error") return { ok: false, model: "gemini-nano-banana-3", error: "500 down", billed: false };
+    if (opts.fail === "expired" && o.previousId) return { ok: false, model: "gemini-nano-banana-3", error: "404 interaction not found", billed: false };
+    n++;
+    return { ok: true, model: "gemini-nano-banana-3", mediaType: "image/png", base64: Buffer.concat([Buffer.from(PNG, "base64"), Buffer.from(`edit${n}`)]).toString("base64"), usd: 0.05, seconds: 12, ...(opts.id === false ? {} : { interactionId: `int-${n}` }) };
+  };
+  return { calls, editImage };
+}
+
+async function editSetup(editor: ReturnType<typeof fakeEditor>, reads: Partial<Record<Take, (copy: string[]) => Partial<PosterRead>>> = {}, format: "poster" | "story" = "story") {
+  const upscale: NonNullable<Repair["upscale"]> = async () => ({ ok: true, model: "gemini-nano-banana-3", mediaType: "image/jpeg", base64: Buffer.from("print").toString("base64"), usd: 0.11, seconds: 9 });
+  const ctx = await setup({ format, reads, repair: { geminiKey: "gemini-test-key", editImage: editor.editImage, upscale } });
+  await ctx.start();
+  const edit = (ask: string) => run(() => editPoster(jsonReq("/api/posters/edit", { sessionId: ctx.sessionId, postId: ctx.postId, ask }), ctx.deps, ctx.starter, true));
+  const version = (attempt: number) => run(() => posterVersion(jsonReq("/api/posters/version", { sessionId: ctx.sessionId, postId: ctx.postId, attempt }), ctx.deps));
+  const shown = async () => Buffer.from(await (await run(() => posterImage(jsonReq("/api/posters/image", { sessionId: ctx.sessionId, postId: ctx.postId }), ctx.deps))).arrayBuffer()).toString("latin1");
+  const status = async () => (await ctx.status()) as unknown as EditView;
+  return { ...ctx, status, edit, version, shown };
+}
+
+type EditView = { edit: { status: string; note: string }; versions: { attempt: number; ask?: string }[]; editsLeft: number; chain?: unknown; print: { status: string; attempt: number }; result: { attempt: number } };
+
+test("a change the owner asks for is made, checked, and becomes a new version; a follow-up continues the same edit", async () => {
+  const editor = fakeEditor();
+  const { edit, status, shown, version, steps } = await editSetup(editor);
+  assert.match(await shown(), /final$/);
+  assert.equal((await edit("Make the headline bigger")).status, 202);
+  let job = await status();
+  assert.equal(job.edit.status, "done");
+  assert.equal(job.versions.length, 2);
+  assert.equal(job.versions[1]!.ask, "Make the headline bigger");
+  assert.equal(job.editsLeft, 3);
+  assert.equal(job.chain, undefined, "the interaction id never reaches the browser");
+  assert.match(await shown(), /edit1$/);
+  assert.match(editor.calls[0]!.text, /Make the headline bigger/);
+  assert.match(Buffer.from(editor.calls[0]!.image, "base64").toString("latin1"), /final$/, "the first change edits the finished painting");
+  assert.equal(editor.calls[0]!.previousId, undefined);
+  assert.equal(steps.filter((s) => s === "read_back").length, 3, "the change is read back like a painting");
+
+  await edit("a bit more");
+  assert.equal(editor.calls[1]!.previousId, "int-1", "a follow-up continues the last edit");
+  job = await status();
+  assert.equal(job.versions.length, 3);
+  assert.match(await shown(), /edit2$/);
+
+  // Step back to the original: a change from there starts fresh from that painting.
+  assert.equal((await version(job.versions[0]!.attempt)).status, 200);
+  assert.match(await shown(), /final$/);
+  await edit("move the photo up");
+  assert.equal(editor.calls[2]!.previousId, undefined);
+  assert.match(Buffer.from(editor.calls[2]!.image, "base64").toString("latin1"), /final$/);
+});
+
+test("a change that fails the checks leaves the poster as it was, and still counts", async () => {
+  const editor = fakeEditor();
+  const misspelt = (copy: string[]) => ({ text: copy.map((l, i) => (i === 0 ? `${l}x` : l)) });
+  const ctx = await editSetup(editor);
+  // Every read-back after the poster is done reads the edit; make edits misspell.
+  const base = ctx.deps.callStep;
+  ctx.deps.callStep = async (o) => {
+    const r = await base(o);
+    if (o.step === "read_back" && /edit\d$/.test(Buffer.from(o.images![0]!.base64, "base64").toString("latin1"))) return { ...r, data: { ...(r.data as PosterRead), ...misspelt(copyFrom(o.user)) } as never };
+    return r;
+  };
+  await ctx.edit("Make the headline bigger");
+  const job = await ctx.status();
+  assert.equal(job.edit.status, "failed");
+  assert.match(job.edit.note, /didn't pass the checks/);
+  assert.equal(job.versions.length, 1);
+  assert.equal(job.editsLeft, 3);
+  assert.match(await ctx.shown(), /final$/);
+});
+
+test("an expired interaction falls back to sending the poster; an edit model error gives the change back", async () => {
+  const expired = fakeEditor({ fail: "expired" });
+  const a = await editSetup(expired);
+  // Pretend an earlier edit made the poster shown.
+  const found = (await a.deps.kv.get<Record<string, unknown>>(`poster/${a.sessionId}/${a.postId}`))!;
+  assert.ok(await a.deps.kv.put(`poster/${a.sessionId}/${a.postId}`, { ...found.value, chain: { interactionId: "old", attempt: 2 } }, { ifMatch: found.etag }));
+  await a.edit("bigger headline");
+  assert.deepEqual(expired.calls.map((c) => c.previousId), ["old", undefined]);
+  assert.equal((await a.status()).edit.status, "done");
+
+  const broken = fakeEditor({ fail: "error" });
+  const b = await editSetup(broken);
+  await b.edit("bigger headline");
+  const job = await b.status();
+  assert.equal(job.edit.status, "failed");
+  assert.equal(job.editsLeft, 4, "our failure doesn't use up a change");
+  assert.equal(job.versions.length, 1);
+});
+
+test("changes are capped per output, refused before the poster is done, and off without a Gemini key", async () => {
+  const editor = fakeEditor();
+  const ctx = await editSetup(editor);
+  for (let i = 0; i < 4; i++) assert.equal((await ctx.edit(`change ${i}`)).status, 202);
+  const capped = await ctx.edit("one more");
+  assert.equal(capped.status, 429);
+  assert.equal((await body(capped) as { error: { code: string } }).error.code, "edit_cap");
+  const off = await run(() => editPoster(jsonReq("/api/posters/edit", { sessionId: ctx.sessionId, postId: ctx.postId, ask: "x" }), ctx.deps, ctx.starter, false));
+  assert.equal(off.status, 503);
+  assert.equal((await ctx.version(40)).status, 404);
+});
+
+test("an 11x17 change gets its own print copy; stepping back brings the earlier print back", async () => {
+  const editor = fakeEditor();
+  const { edit, status, version } = await editSetup(editor, {}, "poster");
+  let job = await status();
+  assert.equal(job.print.attempt, 2);
+  await edit("Make the headline bigger");
+  job = await status();
+  assert.equal(job.print.status, "ready");
+  assert.equal(job.print.attempt, job.result.attempt);
+  assert.notEqual(job.result.attempt, 2);
+  await version(2);
+  job = await status();
+  assert.equal(job.print.attempt, 2);
 });

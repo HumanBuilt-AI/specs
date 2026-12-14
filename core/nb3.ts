@@ -12,11 +12,13 @@ const ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/interactions"
 
 /** The worst a masked repair can cost: the 2K price, in case the model answers bigger than asked. */
 export const NB3_REPAIR_WORST_USD = NB3.usdPerImage["2K"]!;
+/** The worst an owner's edit can cost: the 4K price, in case the model answers bigger than asked. */
+export const NB3_EDIT_WORST_USD = NB3.usdPerImage["4K"]!;
 /** The worst a print copy can cost: the 8K price, in case the model answers bigger than asked. */
 export const NB3_PRINT_WORST_USD = NB3.usdPerImage["8K"]!;
 
 type Block = { type?: string; data?: string; mime_type?: string; mimeType?: string; content?: Block[] };
-type Answer = { error?: { message?: string }; output_image?: Block; outputs?: Block[]; steps?: { type?: string; content?: Block[] }[] };
+type Answer = { id?: string; error?: { message?: string }; output_image?: Block; outputs?: Block[]; steps?: { type?: string; content?: Block[] }[] };
 
 /** The first image in an Interactions answer, wherever this version of the API puts it. */
 export function imageOf(json: Answer): { mediaType: string; base64: string } | null {
@@ -100,4 +102,51 @@ export async function upscale(opts: { apiKey: string; image: string; mediaType: 
   const img = imageOf(json);
   if (!img) return { ok: false, model, error: `${model} returned no image`, billed: true };
   return { ok: true, model, mediaType: img.mediaType, base64: img.base64, usd: NB3.usdPerImage[NB3.printSize] ?? NB3_PRINT_WORST_USD, seconds };
+}
+
+/** An edit's answer, plus the interaction it was made in, so a follow-up ("a bit more") can continue it. */
+export type EditResult = SketchResult & { interactionId?: string };
+
+/**
+ * An owner's change to a finished poster, in their words (Dec 14). The Interactions API keeps each
+ * turn on Google's side for a while, so a follow-up names the last interaction and sends only the
+ * words: the model edits its own last answer. When there's no earlier turn (or it has expired, which
+ * the caller sees as a 4xx and retries without it), the poster goes with the words.
+ */
+export async function editImage(opts: {
+  apiKey: string;
+  /** The poster as it stands. Sent unless `previousId` is given. */
+  image: { base64: string; mediaType: string };
+  text: string;
+  previousId?: string;
+  timeoutMs?: number;
+  fetchImpl?: typeof fetch;
+}): Promise<EditResult> {
+  const doFetch = opts.fetchImpl ?? fetch;
+  const model = NB3.model;
+  const started = Date.now();
+  let res: Response;
+  try {
+    res = await doFetch(ENDPOINT, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-goog-api-key": opts.apiKey },
+      body: JSON.stringify({
+        model,
+        ...(opts.previousId ? { previous_interaction_id: opts.previousId } : {}),
+        input: [...(opts.previousId ? [] : [{ type: "image", mime_type: opts.image.mediaType, data: opts.image.base64 }]), { type: "text", text: opts.text }],
+        response_modalities: ["image"],
+        response_format: { type: "image", mime_type: "image/png", image_size: NB3.editSize },
+        generation_config: { thinking_level: "minimal" },
+      }),
+      signal: AbortSignal.timeout(opts.timeoutMs ?? 150_000),
+    });
+  } catch (err) {
+    return { ok: false, model, error: `${model}: ${err instanceof Error ? err.name : "request failed"}`, billed: true };
+  }
+  const seconds = Math.round((Date.now() - started) / 1000);
+  const json = (await res.json().catch(() => ({}))) as Answer;
+  if (!res.ok) return { ok: false, model, error: `${model}: ${res.status} ${json.error?.message ?? ""}`.trim(), billed: false };
+  const img = imageOf(json);
+  if (!img) return { ok: false, model, error: `${model} returned no image`, billed: true };
+  return { ok: true, model, mediaType: img.mediaType, base64: img.base64, usd: NB3.usdPerImage[NB3.editSize] ?? NB3_EDIT_WORST_USD, seconds, ...(json.id ? { interactionId: json.id } : {}) };
 }
