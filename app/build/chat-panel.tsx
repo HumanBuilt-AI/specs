@@ -4,7 +4,8 @@
 // anything on the left ("why these colors?") or say what's off ("where's the pink?"): Specs
 // answers in a sentence, or brings the one card that makes the change, right in the chat.
 // Closes to a tab; on a phone it's a sheet that slides up.
-import { useEffect, useRef, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
+import { createPortal } from "react-dom";
 import { LIMITS, charCount } from "../../core/limits.ts";
 import { LOGO_ACCEPT } from "../lib/images.ts";
 import { Working } from "../ui/working.tsx";
@@ -23,7 +24,18 @@ export function suggestionsFor(chunks: IntakeChunks, kit: { logoUploadId: string
   return out.slice(0, 4);
 }
 
-export function ChatPanel(props: {
+/**
+ * The chat is fixed to the screen, so it renders on the page body: inside a step's animated
+ * section (a transform) "fixed" means fixed to that section, and the tab sat at its bottom, out
+ * of sight (Scott, Dec 14: "what happened to Ask Specs appearing once it's created").
+ */
+export function ChatPanel(props: Parameters<typeof ChatPanelInner>[0]) {
+  const [ready, setReady] = useState(false);
+  useEffect(() => setReady(true), []);
+  return ready ? createPortal(<ChatPanelInner {...props} />, document.body) : null;
+}
+
+function ChatPanelInner(props: {
   open: boolean;
   onOpen: (open: boolean) => void;
   chats: Turn[];
