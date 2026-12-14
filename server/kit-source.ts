@@ -10,8 +10,7 @@ import type { Image } from "../core/claude.ts";
 import { Refusal } from "./http.ts";
 import type { Session } from "./sessions.ts";
 import type { KV } from "./store.ts";
-import { loadChunks } from "./kit-chunks.ts";
-import { starterChunks } from "../core/starter.ts";
+import { fullKitReady, loadChunks, loadStarterChunks } from "./kit-chunks.ts";
 import { asData } from "../core/prompts.ts";
 
 export type KitPhoto = { file: string; alt: string; mediaType: Image["mediaType"]; base64: string; uploadId?: string };
@@ -50,8 +49,7 @@ export function demoKit(brand: DemoBrandId): KitSource {
 
 const MEDIA = new Set(["image/jpeg", "image/png", "image/gif", "image/webp"]);
 
-/** Whether the session's full kit has been drafted (at least one chunk done). */
-export const fullKitReady = (session: Session) => !!session.extraction?.locked && Object.values(session.extraction.targets ?? {}).some((t) => t.status === "done");
+export { fullKitReady };
 
 /**
  * The visitor's kit, rebuilt from the session's drafted chunks and its uploaded photos. Before a
@@ -62,8 +60,7 @@ export async function sessionKit(deps: { kv: KV }, session: Session): Promise<Ki
   if (!full && !session.starter) {
     throw new Refusal(409, "kit_not_ready", "Build the kit from your uploads, or start quickly with your name, before making posts.");
   }
-  const labelOf = (uploadId: string) => session.uploads.find((u) => u.id === uploadId)?.label;
-  const chunks = full ? await loadChunks(deps, session) : starterChunks(session.starter!, session.picks, labelOf);
+  const chunks = full ? await loadChunks(deps, session) : await loadStarterChunks(deps, session);
   const name = businessNameOf(chunks) ?? (session.starter ? asData(session.starter.name) : null) ?? "Your business";
   const uploadedFonts = session.uploads.filter((u) => u.kind === "font" && u.family);
   const kit = kitFromChunks(chunks, { name, fonts: uploadedFonts.map((u) => ({ family: u.family!, google: !!googleFont(u.family!) })), starter: !full });

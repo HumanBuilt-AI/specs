@@ -343,7 +343,8 @@ export default function BuildKit({ siteKey }: { siteKey: string }) {
     problems.push(...(await each([s], (x) => call("/api/session/starter", { sessionId: sid, starter: x }).then(() => setStarter(x)))));
     setBusy(null);
     if (problems.length) return setError(problems.join(" "));
-    setStage(sid, "brief");
+    // Then fonts and references, both optional (Scott, Dec 14), and the brief.
+    setStage(sid, "fonts");
   }
 
   /** Step 2: the logo goes up as the owner saw it (its flat background cleared unless they kept it). */
@@ -696,7 +697,7 @@ export default function BuildKit({ siteKey }: { siteKey: string }) {
         </StepShell>
       )}
       {sessionId && stage === "fonts" && (
-        <StepShell stage="fonts" onBack={back("colors")} onStartOver={startOver} reading={readingNow}>
+        <StepShell stage="fonts" quick={quickMode} onBack={back(quickMode ? "quick" : "colors")} onStartOver={startOver} reading={quickMode ? undefined : readingNow}>
           <FontsStep
             colors={{ bg: roleHex("background") ?? "#F5F3EF", text: roleHex("text") ?? "#141414", head: roleHex("headings") ?? roleHex("text") ?? "#141414", accent: roleHex("accent") ?? null }}
             name=""
@@ -709,18 +710,19 @@ export default function BuildKit({ siteKey }: { siteKey: string }) {
         </StepShell>
       )}
       {sessionId && stage === "references" && (
-        <StepShell stage="references" onBack={back("fonts")} onStartOver={startOver} reading={readingNow}>
+        <StepShell stage="references" quick={quickMode} onBack={back("fonts")} onStartOver={startOver} reading={quickMode ? undefined : readingNow}>
           <ReferencesStep
             sessionId={sessionId}
             onDone={() => {
               setStage(sessionId, "brief");
-              void buildKit();
+              // A quick start builds no kit here: the starter kit already has these picks.
+              if (!quickMode) void buildKit();
             }}
           />
         </StepShell>
       )}
       {sessionId && stage === "brief" && (
-        <StepShell stage="brief" quick={quickMode} onBack={back(quickMode ? "quick" : "references")} onStartOver={startOver} reading={quickMode ? undefined : readingNow}>
+        <StepShell stage="brief" quick={quickMode} onBack={back("references")} onStartOver={startOver} reading={quickMode ? undefined : readingNow}>
           <BriefForm brief={brief} onChange={setBrief} onSubmit={() => setStage(sessionId, "made")} submitLabel="Make it" />
           {!quickMode && (
             <button type="button" className="quiet" onClick={() => (setBrief(EMPTY_BRIEF), setStage(sessionId, "made"))}>
@@ -758,6 +760,15 @@ export default function BuildKit({ siteKey }: { siteKey: string }) {
               Build my full kit
             </button>
           </div>
+          {/* Ask Specs works on the starter kit too (Scott, Dec 14: it used to appear once something was made). */}
+          <Intake
+            sessionId={sessionId}
+            chunks={intakeChunks}
+            chatOnly
+            onKitChanged={() => {
+              setKitVersion((v) => v + 1);
+            }}
+          />
         </section>
       )}
       {sessionId && stage === "made" && !quickMode && (

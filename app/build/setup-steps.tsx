@@ -25,9 +25,11 @@ export const SETUP_STEPS: { id: Exclude<SetupStage, "made">; name: string; why: 
   { id: "references", name: "References", why: "Optional. Specs borrows their texture and print, never their words or logos." },
   { id: "brief", name: "The brief", why: "Specs only uses facts you give it here or in your files. Nothing is made up." },
 ];
-/** Quick start (Dec 14): two steps to a first piece, with the full kit any time after. */
+/** Quick start (Dec 14): a few steps to a first piece (fonts and references optional), with the full kit any time after. */
 export const QUICK_STEPS: typeof SETUP_STEPS = [
   { id: "quick", name: "Your business", why: "Enough for a first piece. Build your full kit any time after, from the same files, and Specs gets your voice and style too." },
+  { id: "fonts", name: "Fonts", why: "Every word Specs sets is set in these. Keep the pair it suggests if you don't have any." },
+  { id: "references", name: "References", why: "Optional. Specs borrows their texture and print, never their words or logos." },
   { id: "brief", name: "The brief", why: "Specs only uses facts you give it here. Nothing is made up." },
 ];
 

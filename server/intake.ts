@@ -44,7 +44,7 @@ import { assertGenerationOpen } from "./spend.ts";
 import { loadSession, updateSession, type Session } from "./sessions.ts";
 import { update } from "./store.ts";
 import { guardedCall, notBilled, parseBody, freeText, id, type Deps } from "./handlers.ts";
-import { chunkKey, loadChunks } from "./kit-chunks.ts";
+import { chunkKey, kitChunks, starterChunkKey, starterMode } from "./kit-chunks.ts";
 import type { ChunkRecord } from "./extract.ts";
 
 // ---------- storage ----------
@@ -139,17 +139,25 @@ export async function intakeTurn(req: Request, deps: Deps) {
   const session = await loadSession(deps.kv, body.sessionId, now);
   const targets = session.extraction?.targets ?? {};
   const drafted = Object.values(targets).some((t) => t.status === "done");
-  if (!drafted || Object.values(targets).some((t) => t.status === "running")) {
+  // A quick start's starter kit takes changes through Ask Specs too, but has no gaps to fill.
+  const starter = starterMode(session) && !Object.values(targets).some((t) => t.status === "running");
+  if (!starter && (!drafted || Object.values(targets).some((t) => t.status === "running"))) {
     throw new Refusal(409, "kit_not_ready", "Finish drafting the kit before filling the gaps.");
   }
 
-  await planOnce(deps, session);
+  if (!starter) await planOnce(deps, session);
   if (body.undo) await undoSettlement(deps, session, body.undo);
   if (body.reply) await applyReply(deps, session, body.reply);
   if (body.ask) return json(await changeTurn(deps, session, body.ask.trim()));
+  if (starter) {
+    // No planned calls on a starter kit: only what the owner asks for.
+    const st = (await deps.kv.get<IntakeState>(intakeKey(session.id)))?.value ?? empty();
+    const chunks = await kitChunks(deps, session);
+    return json({ ...view(st, chunks, []), starter: true });
+  }
 
   let st = (await deps.kv.get<IntakeState>(intakeKey(session.id)))?.value ?? empty();
-  let chunks = await loadChunks(deps, session);
+  let chunks = await kitChunks(deps, session);
   let gaps = findGaps(chunks, st.resolutions);
   // Anything left that isn't a planned call (a doubt a conflict answer didn't cover) is skipped, not asked.
   if (gaps.length && !nextGap(st, gaps) && !pendingOf(st)) {
@@ -158,7 +166,7 @@ export async function intakeTurn(req: Request, deps: Deps) {
       ...s,
       resolutions: { ...s.resolutions, ...Object.fromEntries(rest.map((id) => [id, { status: "skipped" as const }])) },
     }));
-    chunks = await loadChunks(deps, session);
+    chunks = await kitChunks(deps, session);
     gaps = findGaps(chunks, st.resolutions);
   }
   if (body.peek || !gaps.length || pendingOf(st)) return json(view(st, chunks, gaps));
@@ -189,7 +197,7 @@ export async function intakeTurn(req: Request, deps: Deps) {
 // ---------- the owner's reply ----------
 
 /** A kit built from the chunks as posts would use it now, with the session's uploaded fonts. */
-function kitNow(chunks: Awaited<ReturnType<typeof loadChunks>>, session: Session) {
+function kitNow(chunks: Awaited<ReturnType<typeof kitChunks>>, session: Session) {
   const fonts = session.uploads.filter((u) => u.kind === "font" && u.family).map((u) => ({ family: u.family!, google: !!googleFont(u.family!) }));
   return kitFromChunks(chunks, { name: businessNameOf(chunks) ?? "Your business", fonts });
 }
@@ -211,7 +219,7 @@ async function applyReply(deps: Deps, session: Session, reply: NonNullable<z.inf
   const turn = pendingOf(st);
   if (!turn || turn.id !== reply.turnId) throw new Refusal(409, "stale_reply", "That question was already answered. Reload to see the next one.");
 
-  const chunks = await loadChunks(deps, session);
+  const chunks = await kitChunks(deps, session);
   const gap = turn.request ? requestGap(turn.gap, turn.request.chunk, turn.about, turn.call?.component ?? null) : findGaps(chunks, st.resolutions).find((g) => g.id === turn.gap);
   const call = turn.call!;
 
@@ -282,13 +290,13 @@ async function applyReply(deps: Deps, session: Session, reply: NonNullable<z.inf
 async function planOnce(deps: Deps, session: Session) {
   const st = (await deps.kv.get<IntakeState>(intakeKey(session.id)))?.value ?? empty();
   if (st.plan) return;
-  const chunks = await loadChunks(deps, session);
+  const chunks = await kitChunks(deps, session);
   const plan = triage(findGaps(chunks, st.resolutions), chunks);
 
   // Apply settlements one at a time against fresh chunks, so related items aren't written twice.
   const settled: Settled[] = [];
   for (const set of plan.settle) {
-    const now = await loadChunks(deps, session);
+    const now = await kitChunks(deps, session);
     if (set.mode === "conflict") {
       const gap = findGaps(now, {}).find((g) => g.id === set.gap);
       if (!gap) continue;
@@ -335,6 +343,12 @@ async function undoSettlement(deps: Deps, session: Session, gapId: string) {
 /** Updates one chunk's draft. A chunk that was never drafted is created from the owner's answer. */
 type Draft = Parameters<typeof applyAnswer>[0];
 async function writeChunk(deps: Deps, session: Session, chunk: ExtractChunkId, change: (d: Draft) => NonNullable<Draft>) {
+  if (starterMode(session)) {
+    // A starter kit chunk is built in code; the changed one is kept apart, and a full kit replaces it.
+    const base = (await kitChunks(deps, session))[chunk]?.draft;
+    await update<ChunkRecord | null>(deps.kv, starterChunkKey(session.id, chunk), () => null, (rec) => ({ target: chunk, draft: change(rec && rec.target !== "conflicts" ? rec.draft : base), warnings: [] }) as ChunkRecord);
+    return;
+  }
   await update<ChunkRecord | null>(deps.kv, chunkKey(session.id, chunk), () => null, (rec) => {
     const draft = rec && rec.target !== "conflicts" ? rec.draft : undefined;
     return { target: chunk, draft: change(draft), warnings: rec?.warnings ?? [] } as ChunkRecord;
@@ -364,18 +378,18 @@ async function changeTurn(deps: Deps, session: Session, message: string) {
       ...s,
       turns: [...s.turns.filter((t) => t !== pendingOf(s)), { id: crypto.randomUUID(), gap: "request:logo", about: "Add a logo", say: "Your kit has no logo yet, so posts sign with your name in type. Add one here and every post carries it.", call: null, asked: message }],
     }));
-    const chunks = await loadChunks(deps, session);
+    const chunks = await kitChunks(deps, session);
     return { ...view(st, chunks, findGaps(chunks, st.resolutions)), needLogo: true };
   }
 
   // Logo size: a slider built in code, no model call.
-  const sizeCall = logoSizeCall(message, logoScaleOf((await loadChunks(deps, session))["visual-system"]?.draft.items ?? []));
+  const sizeCall = logoSizeCall(message, logoScaleOf((await kitChunks(deps, session))["visual-system"]?.draft.items ?? []));
   if (sizeCall) {
     const st = await update<IntakeState>(deps.kv, intakeKey(session.id), empty, (s) => ({
       ...s,
       turns: [...s.turns.filter((t) => t !== pendingOf(s)), { id: crypto.randomUUID(), gap: `request:${crypto.randomUUID().slice(0, 8)}`, about: "Logo size", say: "Slide to size your logo; every post signs at that size.", call: sizeCall, asked: message, request: { chunk: "visual-system" } }],
     }));
-    const chunks = await loadChunks(deps, session);
+    const chunks = await kitChunks(deps, session);
     return view(st, chunks, findGaps(chunks, st.resolutions));
   }
 
@@ -387,7 +401,7 @@ async function changeTurn(deps: Deps, session: Session, message: string) {
   });
 
   try {
-    const chunks = await loadChunks(deps, session);
+    const chunks = await kitChunks(deps, session);
     const photos = session.uploads.filter((u) => u.kind === "image" && u.label);
     const now = kitNow(chunks, session);
     const transcript: Transcript = claimed.turns
@@ -435,7 +449,7 @@ async function changeTurn(deps: Deps, session: Session, message: string) {
     const turn: Turn = { id: crypto.randomUUID(), gap: `request:${crypto.randomUUID().slice(0, 8)}`, about, say: call ? oneSentence(data.say) : shortAnswer(data.say), call, asked: message, request: { chunk: data.chunk } };
     // The planned call on screen steps aside; its gap is still open, so it's asked again after.
     const saved = await update<IntakeState>(deps.kv, intakeKey(session.id), empty, (s) => ({ ...s, running: false, turns: [...s.turns.filter((t) => t !== pendingOf(s)), turn] }));
-    const after = await loadChunks(deps, session);
+    const after = await kitChunks(deps, session);
     return view(saved, after, findGaps(after, saved.resolutions));
   } catch (err) {
     const refund = notBilled(err);
