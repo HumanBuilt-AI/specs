@@ -252,7 +252,7 @@ profiles:
 `;
 
 /** The kit a session's posts are made from, built from its drafted (and intake-answered) chunks. */
-export function kitFromChunks(chunks: IntakeChunks, business: { name: string; fonts?: UploadedFont[] }): SessionKit {
+export function kitFromChunks(chunks: IntakeChunks, business: { name: string; fonts?: UploadedFont[]; starter?: boolean }): SessionKit {
   const notes: string[] = [];
   const visual = chunks["visual-system"]?.draft.items ?? [];
   const colors = pickColors(visual, notes);
@@ -278,12 +278,16 @@ export function kitFromChunks(chunks: IntakeChunks, business: { name: string; fo
     "chunk_id: readme",
     "confidence: medium",
     "summary: >-",
-    `  The brand kit for ${business.name.replace(/\n/g, " ")}, drafted by Specs from the owner's uploads and answers.`,
+    business.starter
+      ? `  A starter kit for ${business.name.replace(/\n/g, " ")}, made by Specs from the name, colors and fonts the owner gave.`
+      : `  The brand kit for ${business.name.replace(/\n/g, " ")}, drafted by Specs from the owner's uploads and answers.`,
     "---",
     "",
     `# ${business.name} brand kit`,
     "",
-    "Drafted by Specs from the owner's uploads, then checked with the owner. Each chunk is one idea; every item says which upload it came from.",
+    business.starter
+      ? "A starter kit: only the name, the owner's line, colors, fonts and starred photos. Voice, audience, art direction and guardrails are empty until the full kit is built from the owner's files."
+      : "Drafted by Specs from the owner's uploads, then checked with the owner. Each chunk is one idea; every item says which upload it came from.",
     "",
     "## Chunks",
     "",

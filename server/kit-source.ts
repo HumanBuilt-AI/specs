@@ -11,11 +11,15 @@ import { Refusal } from "./http.ts";
 import type { Session } from "./sessions.ts";
 import type { KV } from "./store.ts";
 import { loadChunks } from "./kit-chunks.ts";
+import { starterChunks } from "../core/starter.ts";
+import { asData } from "../core/prompts.ts";
 
 export type KitPhoto = { file: string; alt: string; mediaType: Image["mediaType"]; base64: string; uploadId?: string };
 export type KitSource = {
   /** A demo brand's id, or "session" for the visitor's own kit. */
   id: DemoBrandId | "session";
+  /** A session's starter kit (quick start), not yet a full kit drafted from uploads. */
+  starter?: boolean;
   files: Record<string, string>;
   businessName: string;
   businessLine: string;
@@ -46,16 +50,23 @@ export function demoKit(brand: DemoBrandId): KitSource {
 
 const MEDIA = new Set(["image/jpeg", "image/png", "image/gif", "image/webp"]);
 
-/** The visitor's kit, rebuilt from the session's drafted chunks and its uploaded photos. */
+/** Whether the session's full kit has been drafted (at least one chunk done). */
+export const fullKitReady = (session: Session) => !!session.extraction?.locked && Object.values(session.extraction.targets ?? {}).some((t) => t.status === "done");
+
+/**
+ * The visitor's kit, rebuilt from the session's drafted chunks and its uploaded photos. Before a
+ * full kit is drafted, a quick start's starter kit stands in (core/starter.ts).
+ */
 export async function sessionKit(deps: { kv: KV }, session: Session): Promise<KitSource> {
-  const targets = session.extraction?.targets ?? {};
-  if (!session.extraction?.locked || !Object.values(targets).some((t) => t.status === "done")) {
-    throw new Refusal(409, "kit_not_ready", "Build the kit from your uploads before making posts.");
+  const full = fullKitReady(session);
+  if (!full && !session.starter) {
+    throw new Refusal(409, "kit_not_ready", "Build the kit from your uploads, or start quickly with your name, before making posts.");
   }
-  const chunks = await loadChunks(deps, session);
-  const name = businessNameOf(chunks) ?? "Your business";
+  const labelOf = (uploadId: string) => session.uploads.find((u) => u.id === uploadId)?.label;
+  const chunks = full ? await loadChunks(deps, session) : starterChunks(session.starter!, session.picks, labelOf);
+  const name = businessNameOf(chunks) ?? (session.starter ? asData(session.starter.name) : null) ?? "Your business";
   const uploadedFonts = session.uploads.filter((u) => u.kind === "font" && u.family);
-  const kit = kitFromChunks(chunks, { name, fonts: uploadedFonts.map((u) => ({ family: u.family!, google: !!googleFont(u.family!) })) });
+  const kit = kitFromChunks(chunks, { name, fonts: uploadedFonts.map((u) => ({ family: u.family!, google: !!googleFont(u.family!) })), starter: !full });
   const used = new Set(Object.values(kit.fonts));
   const fontFiles = uploadedFonts.filter((u) => used.has(u.family!) && !googleFont(u.family!)).map((u) => ({ uploadId: u.id, family: u.family!, ext: u.fontExt ?? "ttf" }));
   const line = chunks["positioning-core"]?.draft.items.find((i) => i.label.toLowerCase().startsWith("what_it_is"))?.value ?? chunks["brand-about"]?.draft.summary ?? "";
@@ -73,7 +84,7 @@ export async function sessionKit(deps: { kv: KV }, session: Session): Promise<Ki
   }
   // The owner's references and sliders become the kit's references chunk (written by code).
   const files = session.references ? { ...kit.files, "references.md": referencesChunk(session.references) } : kit.files;
-  return { id: "session", files, businessName: name, businessLine: line.slice(0, 300), photos, tokensCss: kit.tokensCss, wordmarkLines: kit.wordmarkLines, fontsHref: googleFontsHref(Object.values(kit.fonts)), fontFiles };
+  return { id: "session", ...(full ? {} : { starter: true }), files, businessName: name, businessLine: line.slice(0, 300), photos, tokensCss: kit.tokensCss, wordmarkLines: kit.wordmarkLines, fontsHref: googleFontsHref(Object.values(kit.fonts)), fontFiles };
 }
 
 export async function kitFor(deps: { kv: KV }, session: Session, brand: DemoBrandId | "session"): Promise<KitSource> {
