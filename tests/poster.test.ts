@@ -3,7 +3,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { judgePoster, logoRect, LOGO_SPOT, maskPlan, repaintNote, words, PosterReadSchema, type PosterRead } from "../core/poster.ts";
-import { imageOf, maskEdit } from "../core/nb3.ts";
+import { imageOf, maskEdit, upscale } from "../core/nb3.ts";
 import { decodePng, encodePng, pngSize } from "../server/png.ts";
 import { knockoutPixels } from "../core/picks.ts";
 import { logoSizeCall } from "../core/intake.ts";
@@ -231,4 +231,17 @@ test("the Nano Banana 3 mask edit sends a labeled base and mask, and finds the i
   assert.equal(imageOf({ steps: [] }), null);
   const refused = await maskEdit({ apiKey: "k", base: "", mask: "", text: "", fetchImpl: (async () => new Response(JSON.stringify({ error: { message: "bad mask" } }), { status: 400 })) as unknown as typeof fetch });
   assert.deepEqual(refused.ok ? null : [refused.error, refused.billed], ["gemini-nano-banana-3: 400 bad mask", false]);
+});
+
+test("the print upscale sends the image alone with the upscale task, and asks for a 4K JPEG", async () => {
+  let body: { input: { type: string }[]; generation_config: { image_config: { task: string } }; response_format: { mime_type: string; image_size: string } } | null = null;
+  const fake = (async (_url: string, init: RequestInit) => {
+    body = JSON.parse(String(init.body));
+    return new Response(JSON.stringify({ output_image: { type: "image", mime_type: "image/jpeg", data: "QUJD" } }), { status: 200 });
+  }) as unknown as typeof fetch;
+  const r = await upscale({ apiKey: "k", image: "QkFTRQ==", mediaType: "image/png", fetchImpl: fake });
+  assert.deepEqual(r.ok ? [r.mediaType, r.base64, r.usd] : null, ["image/jpeg", "QUJD", 0.113]);
+  assert.deepEqual(body!.input.map((i) => i.type), ["image"], "text is refused with the upscale task");
+  assert.equal(body!.generation_config.image_config.task, "upscale");
+  assert.deepEqual([body!.response_format.mime_type, body!.response_format.image_size], ["image/jpeg", "4K"]);
 });

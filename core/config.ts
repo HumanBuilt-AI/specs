@@ -49,14 +49,16 @@ export const IMAGE_OPENAI = {
 } as const;
 
 // Nano Banana 3 (Google, launched Dec 8, 2026) through the Gemini API's Interactions endpoint, key
-// GEMINI_API_KEY. Used for one job so far: a masked repair of a poster that failed a check, which
-// repaints only the failed area (core/nb3.ts). Paid tier only; prices per output image from the
+// GEMINI_API_KEY. Two jobs (core/nb3.ts): a masked repair of a poster that failed a check, which
+// repaints only the failed area, and the 11x17 poster's print copy (upscale to 4K). Paid tier only; prices per output image from the
 // launch pricing (Dec 2026: 1K $0.0336, 2K $0.0504, 4K $0.113, 8K $0.3402). Check before relying on them.
 export const NB3 = {
   model: "gemini-nano-banana-3",
   usdPerImage: { "1K": 0.0336, "2K": 0.0504, "4K": 0.113, "8K": 0.3402 } as Record<string, number>,
   /** The size a masked repair asks for: the paintings are 1024 px wide, and mask edits top out at 2K. */
   repairSize: "1K",
+  /** The 11x17 poster's print copy: 4K on the long side is about 240 dpi at 17 inches once trimmed. */
+  printSize: "4K",
 } as const;
 
 // USD per million tokens, for the cost line on the review page. Check current pricing before relying on it.

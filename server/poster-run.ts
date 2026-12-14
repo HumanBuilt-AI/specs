@@ -13,7 +13,7 @@ import { checkBold, fillEchoes } from "../core/bold.ts";
 import { asData, fillPrompt } from "../core/prompts.ts";
 import { PosterReadSchema, judgePoster, logoSpotWords, maskPlan, maskRepairNote, repaintNote, repairReport, type MaskRect, type PosterRead, type PosterVerdict } from "../core/poster.ts";
 import { paintOpenAI, OPENAI_WORST_USD } from "../core/image-openai.ts";
-import { maskEdit, NB3_REPAIR_WORST_USD } from "../core/nb3.ts";
+import { maskEdit, upscale, NB3_REPAIR_WORST_USD, NB3_PRINT_WORST_USD } from "../core/nb3.ts";
 import type { SketchResult } from "../core/sketch.ts";
 import { decodePng, encodePng, pngSize } from "./png.ts";
 import type { Image } from "../core/claude.ts";
@@ -22,14 +22,14 @@ import { guardedCall, type Deps } from "./handlers.ts";
 import { reserve, settle } from "./spend.ts";
 import { updateSession } from "./sessions.ts";
 import { inputs, pick, copyOf } from "./bold-run.ts";
-import { loadPosterJob, posterImageKey, posterPlateKey, updatePosterJob, type PosterAttempt, type PosterJob, type PosterTrigger } from "./poster.ts";
+import { loadPosterJob, posterImageKey, posterPlateKey, posterPrintKey, PRINT_PART_BYTES, updatePosterJob, type PosterAttempt, type PosterJob, type PosterTrigger } from "./poster.ts";
 import { referenceImages } from "./references.ts";
 import { OUTPUTS, canvasWords, keptWidth, type OutputFormat } from "../core/outputs.ts";
 
 /** The painter, swappable in tests. Real runs use paintOpenAI. */
 export type Paint = typeof paintOpenAI;
 /** The masked repair (Nano Banana 3), swappable in tests. Without a Gemini key there's no masked repair. */
-export type Repair = { geminiKey?: string; maskEdit?: typeof maskEdit };
+export type Repair = { geminiKey?: string; maskEdit?: typeof maskEdit; upscale?: typeof upscale };
 
 /** Runs a poster job. Never throws: failures are written to the job for the browser. */
 export async function runPoster(deps: Deps, t: PosterTrigger, openaiKey: string | undefined, paint: Paint = paintOpenAI, repair: Repair = {}): Promise<void> {
@@ -45,6 +45,7 @@ export async function runPoster(deps: Deps, t: PosterTrigger, openaiKey: string 
   try {
     if (!openaiKey) throw new Error("OPENAI_API_KEY isn't set.");
     await paintAndCheck(deps, t, openaiKey, paint, repair);
+    await makePrint(deps, t, repair);
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     console.error("Poster failed:", message);
@@ -73,6 +74,10 @@ async function paintAndCheck(deps: Deps, t: PosterTrigger, apiKey: string, paint
     x.logo ? "The logo file is kept back for code to place." : "No logo file was given.",
   ].join("\n");
   const spot = logoSpotWords(keptWidth(format));
+  // The 11x17 poster is painted at 1024x1536, far too small to print: once it passes, a print-size
+  // copy is made (makePrint). Marked here, with done, so the browser keeps following the job.
+  const printing = format === "poster" && Boolean(repair.geminiKey);
+  const done = (attempt: number, mediaType: string) => set((j) => ({ ...j, status: "done", stage: "Done", result: { attempt, mediaType }, ...(printing ? { print: { status: "working" as const } } : {}) }));
 
   /** One take: paint (or repair in place), store, read back, judge. Returns the attempt (and keeps the verdict for a repaint). */
   const take = async (n: number, quality: "low" | "high", note: string, repairing?: { painting: Image; problems: string[] }, masked?: { rects: MaskRect[]; verdict: PosterVerdict }) => {
@@ -134,7 +139,7 @@ async function paintAndCheck(deps: Deps, t: PosterTrigger, apiKey: string, paint
   await set((j) => ({ ...j, status: "painting", stage: "Painting a first look" }));
   const [quick, final] = await Promise.allSettled([take(1, "low", "a quick first look: bold and simple, every word large"), take(2, "high", "your best version")]);
   if (final.status === "fulfilled" && final.value.verdict.pass) {
-    await set((j) => ({ ...j, status: "done", stage: "Done", result: { attempt: 2, mediaType: final.value.mediaType } }));
+    await done(2, final.value.mediaType);
     return;
   }
   if (quick.status === "rejected" && final.status === "rejected") throw final.reason;
@@ -154,7 +159,7 @@ async function paintAndCheck(deps: Deps, t: PosterTrigger, apiKey: string, paint
         return null;
       });
       if (fixed?.verdict.pass) {
-        await set((j) => ({ ...j, status: "done", stage: "Done", result: { attempt: fixed.attempt.n, mediaType: fixed.mediaType } }));
+        await done(fixed.attempt.n, fixed.mediaType);
         return;
       }
     }
@@ -164,12 +169,12 @@ async function paintAndCheck(deps: Deps, t: PosterTrigger, apiKey: string, paint
   const againN = n;
   const again = await take(againN, "high", missed ? repaintNote(missed) : "your best version", repairing).catch(() => null);
   if (again?.verdict.pass) {
-    await set((j) => ({ ...j, status: "done", stage: "Done", result: { attempt: againN, mediaType: again.mediaType } }));
+    await done(againN, again.mediaType);
     return;
   }
   // The quick take passed even though the finals didn't: it becomes the result rather than nothing.
   if (quick.status === "fulfilled" && quick.value.verdict.pass) {
-    await set((j) => ({ ...j, status: "done", stage: "Done", result: { attempt: 1, mediaType: quick.value.mediaType } }));
+    await done(1, quick.value.mediaType);
     return;
   }
   // Nothing passed. The B version (a painted plate with the real type set over it by code, so
@@ -260,4 +265,34 @@ async function repairInPlace(repair: Repair, painting: string, rects: MaskRect[]
   const merged = px.rgb.slice();
   for (let i = 0; i < w * h; i++) if (mask[i]) merged.set(out.rgb.subarray(i * 3, i * 3 + 3), i * 3);
   return { ...r, mediaType: "image/png", base64: encodePng(w, h, merged, 3).toString("base64") };
+}
+
+/**
+ * The print copy of a finished 11x17 poster (Dec 14): Nano Banana 3's upscale task takes the 1024x1536
+ * painting to 4K (about 2730x4096, roughly 240 dpi at 17 inches once trimmed), as a JPEG so it
+ * stays a few MB. Upscaling repaints nothing, so the checked painting is still what's printed; the
+ * browser sets the logo on it the same way. A failure leaves the screen-size poster as it is.
+ */
+async function makePrint(deps: Deps, t: PosterTrigger, repair: Repair) {
+  const job = await loadPosterJob(deps.kv, t.sessionId, t.postId);
+  if (job?.status !== "done" || job.print?.status !== "working" || !job.result || !repair.geminiKey) return;
+  const setPrint = (print: NonNullable<PosterJob["print"]>) => updatePosterJob(deps.kv, t.sessionId, t.postId, (j) => ({ ...j, print }));
+  try {
+    const bytes = await deps.kv.getBytes(posterImageKey(t.sessionId, t.postId, job.result.attempt));
+    if (!bytes) throw new Error("The finished poster wasn't found.");
+    const reservation = await reserve(deps.kv, deps.settings, deps.now(), NB3_PRINT_WORST_USD);
+    const r = await (repair.upscale ?? upscale)({ apiKey: repair.geminiKey, image: Buffer.from(bytes).toString("base64"), mediaType: job.result.mediaType });
+    await settle(deps.kv, reservation, r.ok ? r.usd : r.billed ? NB3_PRINT_WORST_USD : 0);
+    if (!r.ok) throw new Error(r.error);
+    const out = Buffer.from(r.base64, "base64");
+    const parts = Math.ceil(out.byteLength / PRINT_PART_BYTES);
+    for (let i = 0; i < parts; i++) {
+      const slice = out.subarray(i * PRINT_PART_BYTES, (i + 1) * PRINT_PART_BYTES);
+      await deps.kv.putBytes(posterPrintKey(t.sessionId, t.postId, i), slice.buffer.slice(slice.byteOffset, slice.byteOffset + slice.byteLength) as ArrayBuffer, { part: i });
+    }
+    await setPrint({ status: "ready", mediaType: r.mediaType, parts, seconds: r.seconds });
+  } catch (err) {
+    console.error("Print copy failed:", err instanceof Error ? err.message : String(err));
+    await setPrint({ status: "failed" }).catch(() => {});
+  }
 }
