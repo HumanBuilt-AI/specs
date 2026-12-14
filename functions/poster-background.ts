@@ -4,7 +4,7 @@
 import { z } from "zod";
 import { runPoster } from "../server/poster-run.ts";
 import { backgroundDeps } from "../server/bold-start.ts";
-import { openaiKey } from "../server/poster-start.ts";
+import { geminiKey, openaiKey } from "../server/poster-start.ts";
 
 const Trigger = z.strictObject({
   sessionId: z.string().min(1).max(64),
@@ -17,5 +17,5 @@ export default async (req: Request) => {
   const t = Trigger.safeParse(await req.json().catch(() => null));
   // runPoster checks the token against the stored job before it spends anything.
   if (!t.success) return;
-  await runPoster(backgroundDeps(), t.data, openaiKey());
+  await runPoster(backgroundDeps(), t.data, openaiKey(), undefined, { geminiKey: geminiKey() });
 };

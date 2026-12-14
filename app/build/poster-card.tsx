@@ -15,7 +15,7 @@ import { Working } from "../ui/working.tsx";
 import { Thumb } from "./bold-version.tsx";
 import { logoOnBackground } from "../lib/logo.ts";
 
-type Attempt = { n: number; quality?: "low" | "high"; pass: boolean; problems: string[]; model: string; seconds: number };
+type Attempt = { n: number; quality?: "low" | "high"; pass: boolean; problems: string[]; masked?: boolean; model: string; seconds: number };
 export type PosterB = { html: string; css: string; usesPhoto: boolean; rationale: { decision: string; choice: string; reason: string; cites: string[] }[]; plateMediaType: string };
 type Job = {
   status: "painting" | "checking" | "done" | "fallback" | "b_ready" | "failed";
@@ -23,6 +23,8 @@ type Job = {
   attempts: Attempt[];
   result?: { attempt: number; mediaType: string };
   firstLook?: { attempt: number; mediaType: string };
+  /** The 11x17 poster's print copy (4K), served in parts. */
+  print?: { status: "working" | "ready" | "failed"; mediaType?: string; parts?: number };
   b?: PosterB;
   error?: string;
 };
@@ -42,13 +44,30 @@ async function fetchDataUrl(path: string, body: unknown): Promise<string> {
   });
 }
 
+/** The print copy's parts, joined, as a data URL. */
+async function fetchPrint(sessionId: string, postId: string, parts: number, mediaType: string): Promise<string> {
+  const blobs: Blob[] = [];
+  for (let part = 0; part < parts; part++) {
+    const res = await fetch("/api/posters/image", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ sessionId, postId, which: "print", part }) });
+    if (!res.ok) throw new Error("The print file couldn't be loaded.");
+    blobs.push(await res.blob());
+  }
+  const blob = new Blob(blobs, { type: mediaType });
+  return await new Promise<string>((resolve, reject) => {
+    const r = new FileReader();
+    r.onload = () => resolve(String(r.result));
+    r.onerror = () => reject(new Error("The print file couldn't be loaded."));
+    r.readAsDataURL(blob);
+  });
+}
+
 /**
  * The painting trimmed to the output's shape, with the owner's real logo set in the logo spot (the
  * painter leaves it as plain paper). The logo is checked against the spot it actually lands on, not
  * the kit's background: Scott's first live poster had a cream patch there, and the knockout made for
  * the plum background turned the logo white on cream (Nov 27).
  */
-async function finish(painted: string, logo: string | null, format: OutputFormat, look: { text: string | null; scale: number }): Promise<string> {
+async function finish(painted: string, logo: string | null, format: OutputFormat, look: { text: string | null; scale: number }, type: "image/png" | "image/jpeg" = "image/png"): Promise<string> {
   try {
     const art = new Image();
     art.src = painted;
@@ -70,7 +89,7 @@ async function finish(painted: string, logo: string | null, format: OutputFormat
       await ink.decode();
       ctx.drawImage(ink, r.x, r.y, r.w, r.h);
     }
-    return canvas.toDataURL("image/png");
+    return type === "image/jpeg" ? canvas.toDataURL(type, 0.95) : canvas.toDataURL(type);
   } catch {
     return painted;
   }
@@ -143,10 +162,14 @@ export function PosterCard(props: {
   const [first, setFirst] = useState<string | null>(null);
   const [page, setPage] = useState<string | null>(null);
   const [download, setDownload] = useState<string | null>(null);
+  const [printRaw, setPrintRaw] = useState<string | null>(null);
+  const [printFile, setPrintFile] = useState<string | null>(null);
 
   // Follow the job. Browsers pause timers in a hidden tab, so coming back checks at once.
   useEffect(() => {
-    if (!job || job.status === "done" || job.status === "b_ready" || job.status === "failed") return;
+    // A done poster is still followed while its print copy is being made.
+    const printing = job?.status === "done" && job.print?.status === "working";
+    if (!job || (job.status === "done" && !printing) || job.status === "b_ready" || job.status === "failed") return;
     let stopped = false;
     const poll = async () => {
       if (stopped) return;
@@ -179,6 +202,19 @@ export function PosterCard(props: {
     if (!job?.firstLook || firstRaw || job.status === "done") return;
     fetchDataUrl("/api/posters/image", { sessionId, postId, which: "first" }).then(setFirstRaw, () => {});
   }, [job, firstRaw, sessionId, postId]);
+  // The print copy, once it's made.
+  useEffect(() => {
+    if (job?.print?.status !== "ready" || printRaw) return;
+    fetchPrint(sessionId, postId, job.print.parts ?? 1, job.print.mediaType ?? "image/jpeg").then(setPrintRaw, () => {});
+  }, [job, printRaw, sessionId, postId]);
+  useEffect(() => {
+    let live = true;
+    if (printRaw) void finish(printRaw, logo, format, look, "image/jpeg").then((x) => live && setPrintFile(x));
+    return () => {
+      live = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [printRaw, logo, format, lookKey]);
   // Trim each to the output's shape and set the real logo on it (again, if the logo arrives or changes later).
   useEffect(() => {
     let live = true;
@@ -249,7 +285,8 @@ export function PosterCard(props: {
   const Label = OUTPUTS[format].label;
 
   if (job.status === "done") {
-    const repainted = job.attempts.some((a) => a.n === 3);
+    const repainted = job.attempts.some((a) => a.n >= 3);
+    const repairedInPlace = job.attempts.some((a) => a.n === job.result?.attempt && a.masked);
     const quickWon = job.result?.attempt === 1;
     return (
       <figure className="poster-result">
@@ -260,13 +297,20 @@ export function PosterCard(props: {
           <b>Your {label}</b>
           <span className="muted small">
             Painted with an image model, with your real logo set on top. Every word and your photo were checked against the kit.
-            {quickWon ? " The detailed version missed a check, so this is the quick one." : repainted ? " The first painting missed a check, so it was repainted." : ""}
+            {quickWon ? " The detailed version missed a check, so this is the quick one." : repairedInPlace ? " The first painting missed a check, so just that part was repainted." : repainted ? " The first painting missed a check, so it was repainted." : ""}
           </span>
           {image && (
             <a className="c-btn" href={image} download={file}>
               Download PNG
             </a>
           )}
+          {printFile ? (
+            <a className="c-btn" href={printFile} download={`${format}-print.jpg`}>
+              Download print file (JPG)
+            </a>
+          ) : job.print?.status === "working" ? (
+            <span className="muted small">Making a print-size file, about half a minute…</span>
+          ) : null}
         </figcaption>
       </figure>
     );

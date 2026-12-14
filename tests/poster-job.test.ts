@@ -6,7 +6,8 @@ import assert from "node:assert/strict";
 import { respond } from "../server/http.ts";
 import { startSession, createPost, writePost } from "../server/handlers.ts";
 import { startPoster, posterStatus, posterImage, posterPlate, type PosterTrigger } from "../server/poster.ts";
-import { runPoster, type Paint } from "../server/poster-run.ts";
+import { runPoster, type Paint, type Repair } from "../server/poster-run.ts";
+import { decodePng, encodePng } from "../server/png.ts";
 import { todaysSpend } from "../server/spend.ts";
 import type { Deps } from "../server/handlers.ts";
 import type { PosterRead } from "../core/poster.ts";
@@ -18,14 +19,27 @@ const PNG = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47]), Buffer.alloc(3
 /** Every quoted line of the copy the read-back prompt was given, as the poster's text. */
 const copyFrom = (user: string) => [...user.matchAll(/^\w+: "(.*)" \(\d+ characters\)$/gm)].map((m) => m[1]!);
 
-type Take = "quick" | "final" | "repaint";
+type Take = "quick" | "final" | "repaint" | "masked";
 /** Which take a painting prompt asked for. */
 const takeOf = (prompt: string): Take => (/The last painting failed/.test(prompt) ? "repaint" : /a quick first look/.test(prompt) ? "quick" : "final");
 /** Each fake painting is a PNG that ends with its take's name, so the fake read-back knows which it reads. */
 const pngFor = (t: Take) => Buffer.concat([Buffer.from(PNG, "base64"), Buffer.from(t)]).toString("base64");
-const takeIn = (base64: string): Take => (Buffer.from(base64, "base64").toString("latin1").match(/(quick|final|repaint)$/)?.[1] as Take) ?? "final";
+/** A real 64x96 gray PNG, for the masked repair (which decodes the painting). */
+export const REAL = (() => {
+  const rgb = new Uint8Array(64 * 96 * 3).fill(200);
+  return encodePng(64, 96, rgb, 3).toString("base64");
+})();
+const realFor = (t: Take) => Buffer.concat([Buffer.from(REAL, "base64"), Buffer.from(t)]).toString("base64");
+/** A masked repair's result has no marker (it's re-encoded): it's the one with the fake model's red in it. */
+const isMasked = (base64: string) => {
+  const px = decodePng(Buffer.from(base64, "base64"));
+  if (!px) return false;
+  for (let i = 0; i < px.rgb.length; i += 3) if (px.rgb[i] === 255 && px.rgb[i + 1] === 0) return true;
+  return false;
+};
+const takeIn = (base64: string): Take => (Buffer.from(base64, "base64").toString("latin1").match(/(quick|final|repaint)$/)?.[1] as Take) ?? (isMasked(base64) ? "masked" : "final");
 
-async function setup(opts: { reads?: Partial<Record<Take, (copy: string[]) => Partial<PosterRead>>>; paintFails?: boolean; format?: "poster" | "story" | "square" } = {}) {
+async function setup(opts: { reads?: Partial<Record<Take, (copy: string[]) => Partial<PosterRead>>>; paintFails?: boolean; format?: "poster" | "story" | "square"; repair?: Repair; realPng?: boolean } = {}) {
   const made = makeDeps();
   const base = made.deps.callStep;
   const steps: string[] = [];
@@ -37,7 +51,7 @@ async function setup(opts: { reads?: Partial<Record<Take, (copy: string[]) => Pa
     if (o.step === "read_back") {
       const copy = copyFrom(o.user);
       const tweak = opts.reads?.[takeIn(o.images![0]!.base64)]?.(copy) ?? {};
-      const data: PosterRead = { text: copy, photo_text: [], logo_text: [], logo: "missing", logo_count: 0, logo_notes: "", logo_spot_clear: true, photo: (o.images?.length ?? 0) === 3 ? "same" : "none_given", photo_notes: "", hard_to_read: [], ...tweak };
+      const data: PosterRead = { text: copy, photo_text: [], logo_text: [], logo: "missing", logo_count: 0, logo_notes: "", logo_spot_clear: true, photo: (o.images?.length ?? 0) === 3 ? "same" : "none_given", photo_notes: "", hard_to_read: [], regions: [], ...tweak };
       return { data: data as never, usage: { step: o.step, model: "claude-sonnet-5-5", input: 1, output: 1, cacheRead: 0, cacheWrite: 0, usd: 0.02 } };
     }
     if (o.step === "compose_print") return { data: { ...COMPOSED, rationale: [...COMPOSED.rationale, { decision: "art zones", choice: "A big record lower right.", reason: "Room for type top left.", cites: [] }] } as never, usage: { step: o.step, model: "claude-sonnet-5-5", input: 1, output: 1, cacheRead: 0, cacheWrite: 0, usd: 0.1 } };
@@ -47,7 +61,7 @@ async function setup(opts: { reads?: Partial<Record<Take, (copy: string[]) => Pa
     paintPrompts.push(o.text);
     paintImages.push((o.images ?? []).map((i) => takeIn(i.base64)));
     if (opts.paintFails) return { ok: false, error: "500 from the painter", billed: false, model: "gpt-image-2.5-sunburst" } as never;
-    return { ok: true, base64: pngFor(takeOf(o.text)), mediaType: "image/png", model: "gpt-image-2.5-sunburst", usd: 0.2, seconds: 40 } as never;
+    return { ok: true, base64: (opts.realPng ? realFor : pngFor)(takeOf(o.text)), mediaType: "image/png", model: "gpt-image-2.5-sunburst", usd: 0.2, seconds: 40 } as never;
   };
   const s = await body(await run(() => startSession(jsonReq("/api/session", { turnstileToken: "good-token" }), deps)));
   const sessionId = s.sessionId as string;
@@ -57,7 +71,7 @@ async function setup(opts: { reads?: Partial<Record<Take, (copy: string[]) => Pa
   const triggers: PosterTrigger[] = [];
   const starter = async (t: PosterTrigger) => {
     triggers.push(t);
-    await runPoster(deps, t, "test-key", paint);
+    await runPoster(deps, t, "test-key", paint, opts.repair);
   };
   const status = async () => body(await run(() => posterStatus(jsonReq("/api/posters/status", { sessionId, postId }), deps)));
   const start = () => run(() => startPoster(jsonReq("/api/posters/start", { sessionId, postId, ...(opts.format ? { format: opts.format } : {}) }), deps, starter, true));
@@ -111,6 +125,116 @@ test("a final that fails gets one repaint told what failed", async () => {
   const repair = (attempts.find((a) => a.n === 3) as { repair?: { fixed: string[]; unresolved: string[]; introduced: string[] } }).repair;
   assert.equal(repair?.fixed.length, 2);
   assert.deepEqual([repair?.unresolved.length, repair?.introduced.length], [0, 0]);
+});
+
+/** A fake Nano Banana 3: answers a same-size, all-red PNG, and records what it was sent. */
+function fakeNb3(answer?: { w: number; h: number }) {
+  const sent: { base: string; mask: string; text: string }[] = [];
+  const maskEdit: NonNullable<Repair["maskEdit"]> = async (o) => {
+    sent.push({ base: o.base, mask: o.mask, text: o.text });
+    const size = answer ?? decodePng(Buffer.from(o.base, "base64"))!;
+    const red = new Uint8Array(size.w * size.h * 3);
+    for (let i = 0; i < red.length; i += 3) red[i] = 255;
+    return { ok: true, model: "gemini-nano-banana-3", mediaType: "image/png", base64: encodePng(size.w, size.h, red, 3).toString("base64"), usd: 0.0336, seconds: 9 };
+  };
+  return { sent, maskEdit };
+}
+
+test("a misspelt line is repaired in place: only its area changes, and no whole repaint runs", async () => {
+  const nb3 = fakeNb3();
+  const { start, status, paintPrompts, deps, sessionId, postId } = await setup({
+    realPng: true,
+    repair: { geminiKey: "gemini-test-key", maskEdit: nb3.maskEdit },
+    reads: { final: (copy) => ({ text: [...copy.slice(1), "HINNEAPOLIS"], regions: [{ text: "HINNEAPOLIS", x: 40, y: 60, w: 20, h: 10 }] }) },
+  });
+  await start();
+  const job = await status();
+  assert.equal(job.status, "done", String(job.error));
+  assert.deepEqual(job.result, { attempt: 3, mediaType: "image/png" });
+  const a3 = (job.attempts as { n: number; masked?: boolean; model: string; pass: boolean }[]).find((a) => a.n === 3)!;
+  assert.deepEqual([a3.masked, a3.model, a3.pass], [true, "gemini-nano-banana-3", true]);
+  assert.equal(paintPrompts.length, 2, "no whole repaint");
+  assert.equal(nb3.sent.length, 1);
+  assert.match(nb3.sent[0]!.text, /"hinneapolis" is painted but isn't in the copy/);
+  // The mask: white over the line's box plus padding, black elsewhere, the painting's own size.
+  const mask = decodePng(Buffer.from(nb3.sent[0]!.mask, "base64"))!;
+  assert.deepEqual([mask.w, mask.h], [64, 96]);
+  const at = (x: number, y: number) => mask.rgb[(y * 64 + x) * 3];
+  assert.equal(at(32, 62), 255);
+  assert.equal(at(2, 2), 0);
+  // The served poster: repaired pixels inside the mask, the original's everywhere else.
+  const img = await run(() => posterImage(jsonReq("/api/posters/image", { sessionId, postId }), deps));
+  const served = decodePng(Buffer.from(await img.arrayBuffer()))!;
+  const px = (x: number, y: number) => [...served.rgb.subarray((y * 64 + x) * 3, (y * 64 + x) * 3 + 3)];
+  assert.deepEqual(px(32, 62), [255, 0, 0]);
+  assert.deepEqual(px(2, 2), [200, 200, 200]);
+});
+
+test("a problem that can't be pinned to an area skips the masked repair and repaints whole", async () => {
+  const nb3 = fakeNb3();
+  const { start, status, paintPrompts } = await setup({
+    realPng: true,
+    repair: { geminiKey: "gemini-test-key", maskEdit: nb3.maskEdit },
+    reads: { final: () => ({ photo: "changed" as const, photo_notes: "a new person" }) },
+  });
+  await start();
+  const job = await status();
+  assert.equal(nb3.sent.length, 0);
+  assert.equal(paintPrompts.length, 3);
+  assert.equal(job.status, "done");
+  assert.deepEqual(job.result, { attempt: 3, mediaType: "image/png" });
+});
+
+test("a masked repair that answers the wrong size falls back to the whole repaint", async () => {
+  const nb3 = fakeNb3({ w: 32, h: 48 });
+  const { start, status, paintPrompts } = await setup({
+    realPng: true,
+    repair: { geminiKey: "gemini-test-key", maskEdit: nb3.maskEdit },
+    reads: { final: () => ({ logo_spot_clear: false }) },
+  });
+  await start();
+  const job = await status();
+  assert.equal(nb3.sent.length, 1);
+  assert.equal(paintPrompts.length, 3);
+  assert.match(paintPrompts[2]!, /The last painting failed these checks/);
+  assert.deepEqual(job.result, { attempt: 4, mediaType: "image/png" });
+  const attempts = job.attempts as { n: number; masked?: boolean }[];
+  assert.equal(attempts.some((a) => a.masked), false, "a failed masked call leaves no attempt");
+});
+
+test("a finished 11x17 poster gets a 4K print copy, served in parts; other outputs don't", async () => {
+  const big = Buffer.alloc(5 * 1024 * 1024, 9);
+  const sent: { image: string; mediaType: string }[] = [];
+  const upscale: NonNullable<Repair["upscale"]> = async (o) => {
+    sent.push({ image: o.image, mediaType: o.mediaType });
+    return { ok: true, model: "gemini-nano-banana-3", mediaType: "image/jpeg", base64: big.toString("base64"), usd: 0.113, seconds: 18 };
+  };
+  const { deps, sessionId, postId, start, status } = await setup({ format: "poster", repair: { geminiKey: "gemini-test-key", upscale } });
+  await start();
+  const job = await status();
+  assert.equal(job.status, "done");
+  assert.deepEqual(job.print, { status: "ready", mediaType: "image/jpeg", parts: 2, seconds: 18 });
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0]!.image, pngFor("final"), "the checked painting is what gets upscaled");
+  const part = async (n: number) => run(() => posterImage(jsonReq("/api/posters/image", { sessionId, postId, which: "print", part: n }), deps));
+  const joined = Buffer.concat([Buffer.from(await (await part(0)).arrayBuffer()), Buffer.from(await (await part(1)).arrayBuffer())]);
+  assert.ok(joined.equals(big));
+  assert.equal((await part(2)).status, 404);
+
+  const story = await setup({ format: "story", repair: { geminiKey: "gemini-test-key", upscale } });
+  await story.start();
+  assert.equal((await story.status()).print, undefined);
+  assert.equal(sent.length, 1);
+});
+
+test("a print copy that fails leaves the poster done", async () => {
+  const upscale: NonNullable<Repair["upscale"]> = async () => ({ ok: false, model: "gemini-nano-banana-3", error: "400 bad", billed: false });
+  const { start, status, deps, sessionId, postId } = await setup({ format: "poster", repair: { geminiKey: "gemini-test-key", upscale } });
+  await start();
+  const job = await status();
+  assert.equal(job.status, "done");
+  assert.deepEqual(job.print, { status: "failed" });
+  assert.equal((await run(() => posterImage(jsonReq("/api/posters/image", { sessionId, postId, which: "print" }), deps))).status, 404);
 });
 
 test("when both finals fail, a first look that passed becomes the result", async () => {

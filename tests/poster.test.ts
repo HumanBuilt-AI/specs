@@ -2,7 +2,9 @@
 // Every model reply here is fake, so these cost nothing.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { judgePoster, logoRect, LOGO_SPOT, repaintNote, words, PosterReadSchema, type PosterRead } from "../core/poster.ts";
+import { judgePoster, logoRect, LOGO_SPOT, maskPlan, repaintNote, words, PosterReadSchema, type PosterRead } from "../core/poster.ts";
+import { imageOf, maskEdit, upscale } from "../core/nb3.ts";
+import { decodePng, encodePng, pngSize } from "../server/png.ts";
 import { knockoutPixels } from "../core/picks.ts";
 import { logoSizeCall } from "../core/intake.ts";
 import { sizePercent } from "../core/catalog.ts";
@@ -19,6 +21,7 @@ const COPY = [
 const clean: PosterRead = {
   photo_text: [],
   logo_spot_clear: true,
+  regions: [],
   text: ["HOLIDAY", "LISTENING PARTY", "A night of music discovery, good drinks & great company.", "12/20/26 · 4:20PM - 10PM", "Alcoholic cocktails · Mocktails · Small food offerings"],
   logo_text: ["Good Company", "Records & CDs · Minneapolis"],
   logo: "same",
@@ -166,4 +169,79 @@ test("saying the logo is hard to see or too small offers the logo size slider", 
   assert.ok(logoSizeCall("I can barely see the logo, it's hard to see"));
   assert.ok(logoSizeCall("make the logo 150%"));
   assert.equal(logoSizeCall("change the headline font"), null);
+});
+
+// Masked repairs (Dec 14, Nano Banana 3): repaint only the area a check failed in.
+const SIZE = { w: 1000, h: 1500 };
+
+test("a misspelt word is pinned to its line's box, padded", () => {
+  const read: PosterRead = { ...clean, text: ["HOLIDAY", "LISTENING PRTY", ...clean.text.slice(2)], regions: [{ text: "LISTENING PRTY", x: 10, y: 30, w: 50, h: 8 }] };
+  const v = judgePoster(read, COPY, { photoGiven: true });
+  assert.equal(v.pass, false);
+  const rects = maskPlan(v, read, SIZE, { logoByCode: false });
+  assert.deepEqual(rects, [{ x: 70, y: 405, w: 560, h: 210 }]);
+});
+
+test("the logo spot that isn't clear masks the spot's clear area, inside the kept width", () => {
+  const read: PosterRead = { ...clean, logo_count: 0, logo_spot_clear: false };
+  const v = judgePoster(read, COPY, { photoGiven: true, logoByCode: true });
+  const rects = maskPlan(v, read, SIZE, { logoByCode: true, keep: 0.84 })!;
+  assert.equal(rects.length, 1);
+  assert.equal(rects[0]!.x, Math.round((0.08 - 0.03) * 1000));
+  assert.equal(rects[0]!.y, 0);
+  assert.equal(rects[0]!.w, Math.round((0.08 + LOGO_SPOT.clear.w * 0.84 + 0.03) * 1000) - 50);
+});
+
+test("problems that can't be pinned to an area mean a whole repaint", () => {
+  const changed: PosterRead = { ...clean, photo: "changed", photo_notes: "new people" };
+  assert.equal(maskPlan(judgePoster(changed, COPY, { photoGiven: true }), changed, SIZE, { logoByCode: false }), null, "a changed photo");
+  const dropped: PosterRead = { ...clean, text: clean.text.slice(1) };
+  assert.equal(maskPlan(judgePoster(dropped, COPY, { photoGiven: true }), dropped, SIZE, { logoByCode: false }), null, "a word missing with nothing misspelt");
+  const noBox: PosterRead = { ...clean, text: [...clean.text, "Free entry"] };
+  assert.equal(maskPlan(judgePoster(noBox, COPY, { photoGiven: true }), noBox, SIZE, { logoByCode: false }), null, "no box for the invented line");
+  const huge: PosterRead = { ...noBox, regions: [{ text: "Free entry", x: 0, y: 0, w: 90, h: 70 }] };
+  assert.equal(maskPlan(judgePoster(huge, COPY, { photoGiven: true }), huge, SIZE, { logoByCode: false }), null, "most of the poster is a repaint anyway");
+  assert.equal(maskPlan(judgePoster(clean, COPY, { photoGiven: true }), clean, SIZE, { logoByCode: false }), null, "a pass needs no repair");
+});
+
+test("PNGs round-trip through the encoder and decoder, size from the header", () => {
+  const rgb = new Uint8Array(5 * 4 * 3).map((_, i) => (i * 37) % 256);
+  const png = encodePng(5, 4, rgb, 3);
+  assert.deepEqual(pngSize(png), { w: 5, h: 4 });
+  assert.deepEqual([...decodePng(png)!.rgb], [...rgb]);
+  const gray = decodePng(encodePng(3, 2, new Uint8Array([0, 50, 100, 150, 200, 255]), 1))!;
+  assert.deepEqual([...gray.rgb.subarray(0, 6)], [0, 0, 0, 50, 50, 50]);
+  assert.equal(decodePng(Buffer.from("not a png")), null);
+});
+
+test("the Nano Banana 3 mask edit sends a labeled base and mask, and finds the image in the answer", async () => {
+  let sent: { url: string; headers: Record<string, string>; body: { model: string; input: { type: string; annotations?: { reference_type: string }[] }[] } } | null = null;
+  const fake = (async (url: string, init: RequestInit) => {
+    sent = { url, headers: init.headers as Record<string, string>, body: JSON.parse(String(init.body)) };
+    return new Response(JSON.stringify({ steps: [{ type: "thought" }, { type: "model_output", content: [{ type: "text", text: "Done." }, { type: "image", mime_type: "image/png", data: "QUJD" }] }] }), { status: 200 });
+  }) as unknown as typeof fetch;
+  const r = await maskEdit({ apiKey: "gemini-test-key", base: "QkFTRQ==", mask: "TUFTSw==", text: "Fix it.", fetchImpl: fake });
+  assert.equal(r.ok, true);
+  assert.equal(r.ok && r.base64, "QUJD");
+  assert.equal(sent!.url, "https://generativelanguage.googleapis.com/v1beta/interactions");
+  assert.equal(sent!.headers["x-goog-api-key"], "gemini-test-key");
+  assert.equal(sent!.body.model, "gemini-nano-banana-3");
+  assert.deepEqual(sent!.body.input.map((i) => i.annotations?.[0]?.reference_type ?? i.type), ["base_image", "mask", "text"]);
+  assert.deepEqual(imageOf({ output_image: { type: "image", data: "eHl6" } }), { mediaType: "image/png", base64: "eHl6" });
+  assert.equal(imageOf({ steps: [] }), null);
+  const refused = await maskEdit({ apiKey: "k", base: "", mask: "", text: "", fetchImpl: (async () => new Response(JSON.stringify({ error: { message: "bad mask" } }), { status: 400 })) as unknown as typeof fetch });
+  assert.deepEqual(refused.ok ? null : [refused.error, refused.billed], ["gemini-nano-banana-3: 400 bad mask", false]);
+});
+
+test("the print upscale sends the image alone with the upscale task, and asks for a 4K JPEG", async () => {
+  let body: { input: { type: string }[]; generation_config: { image_config: { task: string } }; response_format: { mime_type: string; image_size: string } } | null = null;
+  const fake = (async (_url: string, init: RequestInit) => {
+    body = JSON.parse(String(init.body));
+    return new Response(JSON.stringify({ output_image: { type: "image", mime_type: "image/jpeg", data: "QUJD" } }), { status: 200 });
+  }) as unknown as typeof fetch;
+  const r = await upscale({ apiKey: "k", image: "QkFTRQ==", mediaType: "image/png", fetchImpl: fake });
+  assert.deepEqual(r.ok ? [r.mediaType, r.base64, r.usd] : null, ["image/jpeg", "QUJD", 0.113]);
+  assert.deepEqual(body!.input.map((i) => i.type), ["image"], "text is refused with the upscale task");
+  assert.equal(body!.generation_config.image_config.task, "upscale");
+  assert.deepEqual([body!.response_format.mime_type, body!.response_format.image_size], ["image/jpeg", "4K"]);
 });
