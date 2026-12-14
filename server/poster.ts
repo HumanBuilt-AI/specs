@@ -23,12 +23,14 @@ import { parseBody, id, type Deps } from "./handlers.ts";
 import { update, type KV } from "./store.ts";
 
 export type PosterAttempt = {
-  /** 1 the quick first look, 2 the final, 3 the final's repaint. */
+  /** 1 the quick first look, 2 the final, then the final's repairs: 3 a masked repair or the whole repaint, 4 the whole repaint after a masked repair missed. */
   n: number;
   quality?: "low" | "high";
   pass: boolean;
   /** Plain sentences from core/poster.ts, for the repaint and the owner's notes. Empty on a pass. */
   problems: string[];
+  /** A masked repair (Nano Banana 3): only the failed areas were repainted. */
+  masked?: boolean;
   /** On a repaint: what it fixed, what it left, and anything it broke, against the painting it repaired. */
   repair?: { fixed: string[]; unresolved: string[]; introduced: string[] };
   model: string;
@@ -52,6 +54,8 @@ export type PosterJob = {
   firstLook?: { attempt: number; mediaType: string };
   /** Set when a painting passed every check. */
   result?: { attempt: number; mediaType: string };
+  /** The 11x17 poster's print copy (Nano Banana 3 upscale to 4K), stored in parts that each fit a function response. */
+  print?: { status: "working" | "ready" | "failed"; mediaType?: string; parts?: number; seconds?: number };
   /** The B version (painted plate, real type set by code), when both paintings failed a check. */
   b?: { html: string; css: string; usesPhoto: boolean; rationale: { decision: string; choice: string; reason: string; cites: string[] }[]; plateMediaType: string };
   error?: string;
@@ -64,10 +68,13 @@ export type StartPosterBackground = (t: PosterTrigger) => Promise<void>;
 export const posterKey = (sessionId: string, postId: string) => `poster/${sessionId}/${postId}`;
 export const posterImageKey = (sessionId: string, postId: string, n: number) => `poster/${sessionId}/${postId}/paint/${n}`;
 export const posterPlateKey = (sessionId: string, postId: string) => `poster/${sessionId}/${postId}/plate`;
+export const posterPrintKey = (sessionId: string, postId: string, part: number) => `poster/${sessionId}/${postId}/print/${part}`;
+/** Netlify caps a function's response at about 6 MB, so the print copy is served in parts of 4 MB. */
+export const PRINT_PART_BYTES = 4 * 1024 * 1024;
 
 const PostBody = z.strictObject({ sessionId: id, postId: id });
 const StartBody = z.strictObject({ sessionId: id, postId: id, format: z.enum(OUTPUT_FORMATS).optional() });
-const ImageBody = z.strictObject({ sessionId: id, postId: id, which: z.enum(["final", "first"]).optional() });
+const ImageBody = z.strictObject({ sessionId: id, postId: id, which: z.enum(["final", "first", "print"]).optional(), part: z.number().int().min(0).max(20).optional() });
 
 export async function loadPosterJob(kv: KV, sessionId: string, postId: string) {
   return (await kv.get<PosterJob>(posterKey(sessionId, postId)))?.value ?? null;
@@ -137,6 +144,13 @@ export async function posterImage(req: Request, deps: Deps) {
   const body = parseBody(ImageBody, await readJson(req, LIMITS.jsonBodyBytes));
   await loadSession(deps.kv, body.sessionId, deps.now());
   const job = await loadPosterJob(deps.kv, body.sessionId, body.postId);
+  if (body.which === "print") {
+    const part = body.part ?? 0;
+    if (job?.status !== "done" || job.print?.status !== "ready" || part >= (job.print.parts ?? 0)) throw new Refusal(404, "no_print", "This poster has no print copy.");
+    const bytes = await deps.kv.getBytes(posterPrintKey(body.sessionId, body.postId, part));
+    if (!bytes) throw new Refusal(404, "no_print", "This poster has no print copy.");
+    return new Response(bytes, { status: 200, headers: { "content-type": "application/octet-stream", "cache-control": "private, max-age=3600" } });
+  }
   const pick = body.which === "first" ? job?.firstLook : job?.status === "done" ? job.result : undefined;
   if (!pick) throw new Refusal(404, "no_poster", "This post has no finished poster.");
   const bytes = await deps.kv.getBytes(posterImageKey(body.sessionId, body.postId, pick.attempt));

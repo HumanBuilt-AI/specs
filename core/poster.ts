@@ -16,6 +16,9 @@ export const PosterReadSchema = z.object({
   photo_notes: z.string(),
   hard_to_read: z.array(z.string()).describe("Copy from the brief that is there but hard to read on a phone. Empty if none."),
   logo_spot_clear: z.boolean().describe("Is the logo spot described in the brief plain paper, with no words, marks or illustration in it? True when no logo spot was asked for."),
+  regions: z
+    .array(z.object({ text: z.string(), x: z.number(), y: z.number(), w: z.number(), h: z.number() }))
+    .describe("Where things sit on the poster, for a repair that repaints only that area: one box per entry in text (the same words), and one with the text \"logo\" for each painted logo counted in logo_count. x and y are the box's top-left corner and w and h its size, all in percent of the poster's width and height (0-100)."),
 });
 export type PosterRead = z.infer<typeof PosterReadSchema>;
 
@@ -137,4 +140,64 @@ export function repaintNote(v: PosterVerdict): string {
 /** What a repair did, compared with the painting it repaired: the problems it fixed, the ones it didn't, and any it caused. */
 export function repairReport(before: string[], after: string[]): { fixed: string[]; unresolved: string[]; introduced: string[] } {
   return { fixed: before.filter((p) => !after.includes(p)), unresolved: before.filter((p) => after.includes(p)), introduced: after.filter((p) => !before.includes(p)) };
+}
+
+/** A box in pixels of the painted image. */
+export type MaskRect = { x: number; y: number; w: number; h: number };
+
+/** Padding around each located box, as a share of the canvas: the reader's boxes are approximate. */
+const MASK_PAD = 0.03;
+/** Past this share of the canvas, a masked repair is nearly a repaint, so the whole-painting repaint runs instead. */
+const MASK_MOST = 0.45;
+
+/**
+ * Where a masked repair may repaint (Dec 14, Nano Banana 3 mask edits): the areas of the painting
+ * that failed a check, in pixels, so everything outside them (the photo, the rest of the type, the
+ * art) stays exactly as it was. Null when a problem can't be pinned to a place: the owner's photo
+ * was changed, a word is missing with no misspelt line to fix, or the reader gave no box for it.
+ * Then the whole-painting repaint runs, as before. `keep` is the share of the width the output keeps (core/outputs.ts).
+ */
+export function maskPlan(v: PosterVerdict, read: PosterRead, painted: { w: number; h: number }, opts: { logoByCode: boolean; keep?: number }): MaskRect[] | null {
+  if (v.pass) return null;
+  if (v.photo === "changed" || v.photo === "missing") return null;
+  if (!opts.logoByCode && (v.logo === "redrawn" || v.logo === "missing" || v.logoCount > 1)) return null;
+  const boxes: { x: number; y: number; w: number; h: number }[] = [];
+  const regionsWith = (match: (r: PosterRead["regions"][number]) => boolean) => read.regions.filter(match);
+  const pinned = (found: PosterRead["regions"]) => {
+    if (!found.length) return false;
+    for (const r of found) boxes.push({ x: r.x / 100, y: r.y / 100, w: r.w / 100, h: r.h / 100 });
+    return true;
+  };
+  // A misspelt word shows up as an invented word on its line, plus the missing one. A missing word
+  // with nothing invented has no line to repaint, so only a whole repaint can add it.
+  if (v.missing.length && !v.invented.length) return null;
+  for (const w of v.invented) if (!pinned(regionsWith((r) => words(r.text).includes(w)))) return null;
+  for (const line of v.hardToRead) {
+    const ws = words(line);
+    if (!pinned(regionsWith((r) => { const rw = words(r.text); return ws.some((w) => rw.includes(w) && !FILLER.has(w)); }))) return null;
+  }
+  if (opts.logoByCode && read.logo_count > 0 && !pinned(regionsWith((r) => r.text.trim().toLowerCase() === "logo"))) return null;
+  if (opts.logoByCode && !read.logo_spot_clear) {
+    const keep = opts.keep ?? 1;
+    const left = (1 - keep) / 2;
+    boxes.push({ x: left, y: 0, w: LOGO_SPOT.clear.w * keep, h: LOGO_SPOT.clear.h });
+  }
+  if (!boxes.length) return null;
+  const rects = boxes.map((b) => {
+    const x0 = Math.max(0, b.x - MASK_PAD), y0 = Math.max(0, b.y - MASK_PAD);
+    const x1 = Math.min(1, b.x + Math.max(0, b.w) + MASK_PAD), y1 = Math.min(1, b.y + Math.max(0, b.h) + MASK_PAD);
+    return { x: Math.round(x0 * painted.w), y: Math.round(y0 * painted.h), w: Math.round((x1 - x0) * painted.w), h: Math.round((y1 - y0) * painted.h) };
+  }).filter((r) => r.w > 0 && r.h > 0);
+  if (!rects.length) return null;
+  // Overlapping boxes would count twice, so measure the union on a coarse grid.
+  const G = 100;
+  const grid = new Uint8Array(G * G);
+  for (const r of rects) for (let gy = Math.floor((r.y / painted.h) * G); gy < Math.ceil(((r.y + r.h) / painted.h) * G); gy++) for (let gx = Math.floor((r.x / painted.w) * G); gx < Math.ceil(((r.x + r.w) / painted.w) * G); gx++) grid[gy * G + gx] = 1;
+  if (grid.reduce((n, c) => n + c, 0) / (G * G) > MASK_MOST) return null;
+  return rects;
+}
+
+/** What a masked repair is told: only the problems, since only the white area can change. */
+export function maskRepairNote(v: PosterVerdict): string {
+  return v.problems.map((p) => `- ${p}`).join("\n");
 }
