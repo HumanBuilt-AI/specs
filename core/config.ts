@@ -59,6 +59,8 @@ export const NB3 = {
   repairSize: "1K",
   /** The 11x17 poster's print copy: 4K on the long side is about 240 dpi at 17 inches once trimmed. */
   printSize: "4K",
+  /** An owner's change to a finished poster ("make the headline bigger"): 2K keeps it sharp; the paintings are 1024 px wide. */
+  editSize: "2K",
 } as const;
 
 // USD per million tokens, for the cost line on the review page. Check current pricing before relying on it.

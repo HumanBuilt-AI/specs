@@ -13,12 +13,14 @@ How to choose:
 - A choice between a few readings ("who is this for"): `ChoiceChips`.
 - A question about what the posts use now ("what fonts are you using?", "which colors?"): `none`, and `say` names them from `posts_use`: font names as written there, colors by name with the hex in brackets. If a font there is a stand-in, say so and offer to change it.
 - The logo is shown readable on any background: code sets the real logo file on every painted poster, story and post, checks its color against the exact spot it lands on, and shows a light or dark knockout when its own color would vanish there. Never change the palette just so the logo shows; if they say the logo is hard to see, pick `none` and say the logo is now checked against the spot it sits on, and that they can ask for it bigger ("make the logo 150%") to get the size slider. Its size is set by that slider, which code offers; never say the logo can't be changed.
+- A change to the one finished poster on screen (see `open_poster`; "make the headline bigger", "move the photo up", "less red behind the title", "this one feels too busy"): pick `none`, set `target` to `poster`, and `say` in one sentence what you'll change on that poster. Only when `open_poster` names one, and only when they mean that poster, not every post. A rule for all their posts ("we never use red", "our headlines are always big") is a kit change as above, even with a poster open. A new word, price or date can't be painted onto a poster: that's a fact for the kit.
 - If the message isn't something the kit can change (a question about how Specs works, or redrawing the logo's artwork, which comes from their upload), or it's already true in the kit, pick `none`: `props` is `{}` and `say` answers them plainly in one or two short sentences, in the kit's terms, not hex codes or file names.
 
 Also give:
 
 - `chunk`: the kit chunk the answer belongs in. Colors and type: visual-system. Photos: art-direction. Voice: voice-core. Words to use or avoid: terminology. Facts: positioning-core, unless another chunk fits better.
 - `about`: what the owner asked, in at most six words ("Use the neon pink").
+- `target`: `poster` only for a change to the open poster (above); otherwise `kit`.
 - `say`: with a component, one sentence, shown above it, saying what the answer changes on their posts. No greeting, no thanks, no questions already printed on the component.
 
 `props` is the component's settings as one JSON object (a string), in exactly the shape below. Fields marked `?` are optional; numbers are character limits.
@@ -74,6 +76,10 @@ What posts are made with right now, worked out in code from the kit:
 Free fonts that pair well; any other Google Fonts family works too:
 {{fonts}}
 </suggested_fonts>
+
+<open_poster>
+{{open_poster}}
+</open_poster>
 
 <owner_message>
 {{owner_message}}

@@ -7,13 +7,17 @@
 // to an area (Nano Banana 3 mask edit, prompts/mask-repair.md: only that area changes), then gets
 // one whole repaint told what failed; a fail after that ends in "fallback". Nothing the checks
 // haven't passed is ever served.
+//
+// The owner's changes to a finished poster (`kind: "edit"`, Dec 14) run here too: Nano Banana 3 edits
+// the poster as it stands (prompts/poster-edit.md), the edit gets the same read-back and judgment,
+// and only an edit that passes becomes a new version.
 import "server-only";
 import { ComposeSchema, TEXT_SLOTS, type Composition } from "../core/compose.ts";
 import { checkBold, fillEchoes } from "../core/bold.ts";
 import { asData, fillPrompt } from "../core/prompts.ts";
 import { PosterReadSchema, judgePoster, logoSpotWords, maskPlan, maskRepairNote, repaintNote, repairReport, type MaskRect, type PosterRead, type PosterVerdict } from "../core/poster.ts";
 import { paintOpenAI, OPENAI_WORST_USD } from "../core/image-openai.ts";
-import { maskEdit, upscale, NB3_REPAIR_WORST_USD, NB3_PRINT_WORST_USD } from "../core/nb3.ts";
+import { editImage, maskEdit, upscale, NB3_EDIT_WORST_USD, NB3_REPAIR_WORST_USD, NB3_PRINT_WORST_USD } from "../core/nb3.ts";
 import type { SketchResult } from "../core/sketch.ts";
 import { decodePng, encodePng, pngSize } from "./png.ts";
 import type { Image } from "../core/claude.ts";
@@ -29,10 +33,11 @@ import { OUTPUTS, canvasWords, keptWidth, type OutputFormat } from "../core/outp
 /** The painter, swappable in tests. Real runs use paintOpenAI. */
 export type Paint = typeof paintOpenAI;
 /** The masked repair (Nano Banana 3), swappable in tests. Without a Gemini key there's no masked repair. */
-export type Repair = { geminiKey?: string; maskEdit?: typeof maskEdit; upscale?: typeof upscale };
+export type Repair = { geminiKey?: string; maskEdit?: typeof maskEdit; upscale?: typeof upscale; editImage?: typeof editImage };
 
 /** Runs a poster job. Never throws: failures are written to the job for the browser. */
 export async function runPoster(deps: Deps, t: PosterTrigger, openaiKey: string | undefined, paint: Paint = paintOpenAI, repair: Repair = {}): Promise<void> {
+  if (t.kind === "edit") return runPosterEdit(deps, t, repair);
   const job = await loadPosterJob(deps.kv, t.sessionId, t.postId);
   if (!job || job.token !== t.token) return; // not a job we started
   let claimed = false;
@@ -77,7 +82,7 @@ async function paintAndCheck(deps: Deps, t: PosterTrigger, apiKey: string, paint
   // The 11x17 poster is painted at 1024x1536, far too small to print: once it passes, a print-size
   // copy is made (makePrint). Marked here, with done, so the browser keeps following the job.
   const printing = format === "poster" && Boolean(repair.geminiKey);
-  const done = (attempt: number, mediaType: string) => set((j) => ({ ...j, status: "done", stage: "Done", result: { attempt, mediaType }, ...(printing ? { print: { status: "working" as const } } : {}) }));
+  const done = (attempt: number, mediaType: string) => set((j) => ({ ...j, status: "done", stage: "Done", result: { attempt, mediaType }, ...(printing ? { print: { status: "working" as const, attempt } } : {}) }));
 
   /** One take: paint (or repair in place), store, read back, judge. Returns the attempt (and keeps the verdict for a repaint). */
   const take = async (n: number, quality: "low" | "high", note: string, repairing?: { painting: Image; problems: string[] }, masked?: { rects: MaskRect[]; verdict: PosterVerdict }) => {
@@ -108,19 +113,7 @@ async function paintAndCheck(deps: Deps, t: PosterTrigger, apiKey: string, paint
     const bytes = Buffer.from(r.base64, "base64");
     await deps.kv.putBytes(posterImageKey(t.sessionId, t.postId, n), bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer, { attempt: n, mediaType: r.mediaType });
 
-    const rb = fillPrompt("read-back", CONTENT.prompts["read-back"], {
-      copy,
-      photo_line: x.photo ? "The owner's photo is the third." : "No owner photo is given.",
-      logo_line: x.logo ? `The logo spot is ${spot}. The real logo goes there later, so the painting should have none.` : "No logo spot: the business name is painted where the logo would go.",
-    });
-    const poster: Image = { mediaType: r.mediaType as Image["mediaType"], base64: r.base64, label: "Image 1: the poster." };
-    const checkImages: Image[] = [
-      poster,
-      ...(x.logo ? [{ ...x.logo, label: "Image 2: the brand's real logo." }] : [{ ...poster, label: "Image 2: no logo file was given; ignore this image and answer logo: missing." }]),
-      ...(x.photo ? [{ ...x.photo, label: "Image 3: the owner's photo." }] : []),
-    ];
-    const read = await guardedCall(deps, "read_back", { ...rb, images: checkImages }, PosterReadSchema);
-    const verdict = judgePoster(read.data, copyList, { photoGiven: Boolean(x.photo), logoGiven: Boolean(x.logo), logoByCode: Boolean(x.logo) });
+    const { poster, read, verdict } = await checkPainting(deps, x, { copy, copyList, spot }, r);
     const problems = verdict.problems.slice(0, 12).map((p) => p.slice(0, 300));
     const attempt: PosterAttempt = { n, quality, pass: verdict.pass, problems, ...(repairing ? { repair: repairReport(repairing.problems, problems) } : {}), ...(masked ? { masked: true } : {}), model: r.model, seconds: r.seconds };
     const media = r.mediaType;
@@ -131,7 +124,7 @@ async function paintAndCheck(deps: Deps, t: PosterTrigger, apiKey: string, paint
       ...(verdict.pass && quality === "low" && j.status !== "done" ? { firstLook: { attempt: n, mediaType: media } } : {}),
       stage: j.status === "done" ? j.stage : quality === "low" ? "Painting the final version" : "Checking the final version",
     }));
-    return { attempt, verdict, read: read.data as PosterRead, mediaType: media, painting: { ...poster, label: "The last painting." } };
+    return { attempt, verdict, read, mediaType: media, painting: { ...poster, label: "The last painting." } };
   };
 
   // The quick take (about 20 s) and the final (about 35 s) paint side by side (Nov 27 speed run 2:
@@ -183,6 +176,24 @@ async function paintAndCheck(deps: Deps, t: PosterTrigger, apiKey: string, paint
   const size = { width: 1080, height: 1080 };
   await set((j) => ({ ...j, status: "fallback", stage: "Building the backup version" }));
   await buildB(deps, t, x, apiKey, paint, set, { business, copy, kit, canvas: `${size.width} × ${size.height} px (1:1). The brand's safe margin is var(--safe-margin).` });
+}
+
+/** Reads every word of a painting back (Claude) and judges it in code against the copy, the photo and the logo spot. */
+async function checkPainting(deps: Deps, x: Awaited<ReturnType<typeof inputs>>, o: { copy: string; copyList: string[]; spot: string }, painting: { base64: string; mediaType: string }) {
+  const rb = fillPrompt("read-back", CONTENT.prompts["read-back"], {
+    copy: o.copy,
+    photo_line: x.photo ? "The owner's photo is the third." : "No owner photo is given.",
+    logo_line: x.logo ? `The logo spot is ${o.spot}. The real logo goes there later, so the painting should have none.` : "No logo spot: the business name is painted where the logo would go.",
+  });
+  const poster: Image = { mediaType: painting.mediaType as Image["mediaType"], base64: painting.base64, label: "Image 1: the poster." };
+  const checkImages: Image[] = [
+    poster,
+    ...(x.logo ? [{ ...x.logo, label: "Image 2: the brand's real logo." }] : [{ ...poster, label: "Image 2: no logo file was given; ignore this image and answer logo: missing." }]),
+    ...(x.photo ? [{ ...x.photo, label: "Image 3: the owner's photo." }] : []),
+  ];
+  const read = await guardedCall(deps, "read_back", { ...rb, images: checkImages }, PosterReadSchema);
+  const verdict = judgePoster(read.data, o.copyList, { photoGiven: Boolean(x.photo), logoGiven: Boolean(x.logo), logoByCode: Boolean(x.logo) });
+  return { poster, read: read.data as PosterRead, verdict };
 }
 
 async function buildB(
@@ -276,9 +287,12 @@ async function repairInPlace(repair: Repair, painting: string, rects: MaskRect[]
 async function makePrint(deps: Deps, t: PosterTrigger, repair: Repair) {
   const job = await loadPosterJob(deps.kv, t.sessionId, t.postId);
   if (job?.status !== "done" || job.print?.status !== "working" || !job.result || !repair.geminiKey) return;
-  const setPrint = (print: NonNullable<PosterJob["print"]>) => updatePosterJob(deps.kv, t.sessionId, t.postId, (j) => ({ ...j, print }));
+  const attempt = job.result.attempt;
+  // Kept by the painting it was made from; shown only while that version is the one shown.
+  const setPrint = (print: NonNullable<PosterJob["print"]>) =>
+    updatePosterJob(deps.kv, t.sessionId, t.postId, (j) => ({ ...j, ...(j.result?.attempt === attempt ? { print } : {}), ...(j.versions?.length ? { prints: { ...j.prints, [String(attempt)]: print } } : {}) }));
   try {
-    const bytes = await deps.kv.getBytes(posterImageKey(t.sessionId, t.postId, job.result.attempt));
+    const bytes = await deps.kv.getBytes(posterImageKey(t.sessionId, t.postId, attempt));
     if (!bytes) throw new Error("The finished poster wasn't found.");
     const reservation = await reserve(deps.kv, deps.settings, deps.now(), NB3_PRINT_WORST_USD);
     const r = await (repair.upscale ?? upscale)({ apiKey: repair.geminiKey, image: Buffer.from(bytes).toString("base64"), mediaType: job.result.mediaType });
@@ -288,11 +302,112 @@ async function makePrint(deps: Deps, t: PosterTrigger, repair: Repair) {
     const parts = Math.ceil(out.byteLength / PRINT_PART_BYTES);
     for (let i = 0; i < parts; i++) {
       const slice = out.subarray(i * PRINT_PART_BYTES, (i + 1) * PRINT_PART_BYTES);
-      await deps.kv.putBytes(posterPrintKey(t.sessionId, t.postId, i), slice.buffer.slice(slice.byteOffset, slice.byteOffset + slice.byteLength) as ArrayBuffer, { part: i });
+      await deps.kv.putBytes(posterPrintKey(t.sessionId, t.postId, i, attempt), slice.buffer.slice(slice.byteOffset, slice.byteOffset + slice.byteLength) as ArrayBuffer, { part: i });
     }
-    await setPrint({ status: "ready", mediaType: r.mediaType, parts, seconds: r.seconds });
+    await setPrint({ status: "ready", attempt, mediaType: r.mediaType, parts, seconds: r.seconds });
   } catch (err) {
     console.error("Print copy failed:", err instanceof Error ? err.message : String(err));
-    await setPrint({ status: "failed" }).catch(() => {});
+    await setPrint({ status: "failed", attempt }).catch(() => {});
+  }
+}
+
+/** Width over height of a PNG or JPEG, or null when it can't be read cheaply. */
+function aspectOf(base64: string): number | null {
+  const b = Buffer.from(base64, "base64");
+  const png = pngSize(b);
+  if (png) return png.w / png.h;
+  // JPEG: walk the markers to the first start-of-frame.
+  if (b[0] !== 0xff || b[1] !== 0xd8) return null;
+  for (let i = 2; i + 9 < b.length; ) {
+    if (b[i] !== 0xff) return null;
+    const marker = b[i + 1]!;
+    const len = b.readUInt16BE(i + 2);
+    if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc) return b.readUInt16BE(i + 7) / Math.max(1, b.readUInt16BE(i + 5));
+    i += 2 + len;
+  }
+  return null;
+}
+
+/**
+ * The owner's change to a finished poster (see editPoster in server/poster.ts). Claims the edit,
+ * asks Nano Banana 3 for it (continuing the last edit's interaction when the poster shown is the one
+ * it made), checks the answer like any painting, and keeps it only if it passes. Never throws.
+ */
+async function runPosterEdit(deps: Deps, t: PosterTrigger, repair: Repair): Promise<void> {
+  const job = await loadPosterJob(deps.kv, t.sessionId, t.postId);
+  if (!job || job.token !== t.token) return; // not a job we started
+  let claimed = false;
+  await updatePosterJob(deps.kv, t.sessionId, t.postId, (j) => {
+    if (j.edit?.status !== "working" || j.edit.ran) return j;
+    claimed = true;
+    return { ...j, edit: { ...j.edit, ran: true } };
+  });
+  if (!claimed) return;
+  const set = (change: (j: PosterJob) => PosterJob) => updatePosterJob(deps.kv, t.sessionId, t.postId, change);
+  const ask = job.edit?.ask ?? "";
+  // A check the edit didn't pass counts as a change used (it was painted); our own failure gives it back.
+  const failed = (note: string, giveBack: boolean) =>
+    set((j) => ({ ...j, edit: { status: "failed", ask, ran: true, note: note.slice(0, 300) }, ...(giveBack ? { editsUsed: Math.max(0, (j.editsUsed ?? 1) - 1) } : {}) })).catch(() => {});
+  try {
+    if (!repair.geminiKey) throw new Error("GEMINI_API_KEY isn't set.");
+    const cur = (await loadPosterJob(deps.kv, t.sessionId, t.postId))!;
+    const from = cur.result;
+    if (cur.status !== "done" || !from) throw new Error("The poster isn't finished.");
+    const x = await inputs(deps, t);
+    const format: OutputFormat = cur.format ?? (x.aspect === "1:1" ? "square" : "poster");
+    const bytes = await deps.kv.getBytes(posterImageKey(t.sessionId, t.postId, from.attempt));
+    if (!bytes) throw new Error("The poster wasn't found.");
+    const base64 = Buffer.from(bytes).toString("base64");
+    const business = x.kit.id === "session" ? asData(x.kit.businessName) : x.kit.businessName;
+    const copy = copyOf(x.slots);
+    const copyList = TEXT_SLOTS.flatMap((s) => (x.slots[s] ? [x.slots[s]!] : []));
+    const spot = logoSpotWords(keptWidth(format));
+    const filled = fillPrompt("poster-edit", CONTENT.prompts["poster-edit"], { business_name: business, logo_spot: spot, copy, ask: asData(ask) });
+    const text = `${filled.system}\n\n${filled.user}`;
+    const edit = repair.editImage ?? editImage;
+    // Continue the last edit's conversation only when the poster shown is the one it made.
+    const previousId = cur.chain?.attempt === from.attempt ? cur.chain.interactionId : undefined;
+    const reservation = await reserve(deps.kv, deps.settings, deps.now(), NB3_EDIT_WORST_USD);
+    let r = await edit({ apiKey: repair.geminiKey, image: { base64, mediaType: from.mediaType }, text, previousId });
+    // Google keeps an interaction for a while, not forever: an expired one is refused, so send the poster instead.
+    if (!r.ok && previousId && !r.billed) r = await edit({ apiKey: repair.geminiKey, image: { base64, mediaType: from.mediaType }, text });
+    await settle(deps.kv, reservation, r.ok ? r.usd : r.billed ? NB3_EDIT_WORST_USD : 0);
+    if (!r.ok) throw new Error(r.error);
+    const before = aspectOf(base64);
+    const after = aspectOf(r.base64);
+    if (before && after && Math.abs(after / before - 1) > 0.02) {
+      await failed("The change came back a different shape, so your poster is as it was.", false);
+      return;
+    }
+    const n = Math.max(0, ...cur.attempts.map((a) => a.n), ...(cur.versions ?? []).map((v) => v.attempt)) + 1;
+    const out = Buffer.from(r.base64, "base64");
+    await deps.kv.putBytes(posterImageKey(t.sessionId, t.postId, n), out.buffer.slice(out.byteOffset, out.byteOffset + out.byteLength) as ArrayBuffer, { attempt: n, mediaType: r.mediaType });
+    const { verdict } = await checkPainting(deps, x, { copy, copyList, spot }, r);
+    const problems = verdict.problems.slice(0, 12).map((p) => p.slice(0, 300));
+    const attempt: PosterAttempt = { n, quality: "high", pass: verdict.pass, problems, edit: ask.slice(0, 300), model: r.model, seconds: r.seconds };
+    if (!verdict.pass) {
+      await set((j) => ({ ...j, attempts: [...j.attempts, attempt] }));
+      await failed(`That change didn't pass the checks (${problems[0] ?? "a check failed"}), so your poster is as it was.`, false);
+      return;
+    }
+    const interactionId = (r as { interactionId?: string }).interactionId;
+    const printing = format === "poster";
+    await set((j) => {
+      const { print: _shown, ...rest } = j;
+      return {
+        ...rest,
+        attempts: [...j.attempts, attempt],
+        versions: [...(j.versions ?? []), { attempt: n, mediaType: r.mediaType, ask: ask.slice(0, 300) }],
+        result: { attempt: n, mediaType: r.mediaType },
+        edit: { status: "done", ask, ran: true },
+        ...(printing ? { print: { status: "working" as const, attempt: n } } : {}),
+        ...(interactionId ? { chain: { interactionId, attempt: n } } : {}),
+      };
+    });
+    if (printing) await makePrint(deps, t, repair);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    console.error("Poster edit failed:", message);
+    await failed("The change didn't go through, so your poster is as it was. Nothing was used up.", true);
   }
 }

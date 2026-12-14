@@ -11,7 +11,7 @@ import { LOGO_ACCEPT } from "../lib/images.ts";
 import { Working } from "../ui/working.tsx";
 import type { IntakeChunks } from "../../core/intake.ts";
 
-type Turn = { id: string; about: string; say: string; call: unknown; answer?: string; skipped?: boolean; asked?: string };
+type Turn = { id: string; about: string; say: string; call: unknown; answer?: string; skipped?: boolean; asked?: string; poster?: boolean };
 
 /** Starters built from the kit as it stands. */
 export function suggestionsFor(chunks: IntakeChunks, kit: { logoUploadId: string | null; photos: unknown[] } | null): string[] {
@@ -51,10 +51,12 @@ function ChatPanelInner(props: {
   draft: string;
   onDraft: (s: string) => void;
   onAsk: (text: string) => void;
+  /** The same words as a rule for every post (the kit), after Specs sent them to the poster on screen. */
+  onAskKit: (text: string) => void;
   onAddLogo: (f: File | null) => void;
   renderCard: (t: Turn) => ReactNode;
 }) {
-  const { open, onOpen, chats, pending, sent, busy, error, suggestions, changesLeft, needLogo, hasLogo, draft, onDraft, onAsk, onAddLogo, renderCard } = props;
+  const { open, onOpen, chats, pending, sent, busy, error, suggestions, changesLeft, needLogo, hasLogo, draft, onDraft, onAsk, onAskKit, onAddLogo, renderCard } = props;
   const scroller = useRef<HTMLDivElement>(null);
   const input = useRef<HTMLInputElement>(null);
   const out = changesLeft === 0;
@@ -115,6 +117,16 @@ function ChatPanelInner(props: {
             </div>
             {pending?.id === t.id && renderCard(t)}
             {t.call == null && t.about === "Add a logo" && hasLogo && <p className="chat-done">✓ Logo added. Every post signs with it now.</p>}
+            {t.poster && (
+              <div className="chat-done">
+                <p>✓ Sent to your poster. It updates there when the change passes the checks.</p>
+                {t === last && !out && (
+                  <button type="button" className="c-btn quiet" disabled={busy} onClick={() => onAskKit(t.asked ?? "")}>
+                    Make it a rule for every post
+                  </button>
+                )}
+              </div>
+            )}
             {t.call != null && pending?.id !== t.id && <p className="chat-done">{t.skipped ? "Left as it was" : `✓ ${t.answer ?? ""}`}</p>}
           </div>
         ))}

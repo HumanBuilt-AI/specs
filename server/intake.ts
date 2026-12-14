@@ -59,6 +59,8 @@ export type Turn = {
   /** A change the owner asked for: their words, and where the answer goes. */
   asked?: string;
   request?: { chunk: ExtractChunkId };
+  /** A change to the finished poster on screen, not the kit: the browser sends it to that poster. */
+  poster?: boolean;
   /** Set once the owner replies. */
   answer?: string;
   skipped?: boolean;
@@ -108,7 +110,7 @@ function view(st: IntakeState, chunks: IntakeChunks, gaps: Gap[]) {
     settled: (st.settled ?? []).map(({ gap, mode, about, text, why }) => ({ gap, mode, about, text, why })),
     turnsLeft: Math.max(0, LIMITS.intakeTurns - st.modelTurns),
     progress: progress(chunks, gaps),
-    turns: st.turns.map(({ id, about, say, call, answer, skipped, asked }) => ({ id, about, say, call, answer, skipped, asked })),
+    turns: st.turns.map(({ id, about, say, call, answer, skipped, asked, poster }) => ({ id, about, say, call, answer, skipped, asked, ...(poster ? { poster } : {}) })),
     changesLeft: Math.max(0, LIMITS.intakeTurns - st.modelTurns),
     pending: pendingOf(st)?.id ?? null,
   };
@@ -124,6 +126,8 @@ const Body = z.strictObject({
   undo: z.string().max(200).optional(),
   /** A change the owner asks for in their own words ("where's the pink?"), any time after drafting. */
   ask: freeText.refine((t) => t.trim().length > 0, { message: "Empty." }).optional(),
+  /** With `ask`: the finished painted output on screen ("poster", "story"), so a change to it can go to it instead of the kit. */
+  poster: z.string().trim().min(1).max(40).optional(),
   reply: z
     .union([
       z.strictObject({ turnId: id, answer: z.record(z.string(), z.unknown()) }),
@@ -148,7 +152,7 @@ export async function intakeTurn(req: Request, deps: Deps) {
   if (!starter) await planOnce(deps, session);
   if (body.undo) await undoSettlement(deps, session, body.undo);
   if (body.reply) await applyReply(deps, session, body.reply);
-  if (body.ask) return json(await changeTurn(deps, session, body.ask.trim()));
+  if (body.ask) return json(await changeTurn(deps, session, body.ask.trim(), body.poster));
   if (starter) {
     // No planned calls on a starter kit: only what the owner asks for.
     const st = (await deps.kv.get<IntakeState>(intakeKey(session.id)))?.value ?? empty();
@@ -370,7 +374,7 @@ const LOGO_WORDS = /\b(logo|wordmark|lockup)\b/i;
  * steps aside (it comes back after), and Specs answers with the one component that makes the
  * change, or a sentence when there's nothing to pick. One guarded Haiku call, inside the same cap.
  */
-async function changeTurn(deps: Deps, session: Session, message: string) {
+async function changeTurn(deps: Deps, session: Session, message: string, openPoster?: string) {
   const now = deps.now();
   // No logo uploaded: the browser offers the logo slot, no model call needed.
   if (LOGO_WORDS.test(message) && !session.uploads.some((u) => u.kind === "logo")) {
@@ -415,10 +419,20 @@ async function changeTurn(deps: Deps, session: Session, message: string) {
       fonts: CURATED_FONTS,
       message,
       postsUse: postsUseText(now),
+      openPoster,
     });
     const { data } = await guardedCall(deps, "intake", prompt, ChangeTurnSchema, approxTokens(prompt.system + prompt.user));
 
     let call: ParsedCall | null = null;
+    // A change to the open poster: no card, the browser sends the owner's words to that poster.
+    const toPoster = Boolean(openPoster) && data.target === "poster";
+    if (toPoster) {
+      const about = data.about.replace(/\s+/g, " ").trim().slice(0, 60) || "Change the poster";
+      const turn: Turn = { id: crypto.randomUUID(), gap: `request:${crypto.randomUUID().slice(0, 8)}`, about, say: shortAnswer(data.say), call: null, asked: message, poster: true };
+      const saved = await update<IntakeState>(deps.kv, intakeKey(session.id), empty, (s) => ({ ...s, running: false, turns: [...s.turns.filter((t) => t !== pendingOf(s)), turn] }));
+      const after = await kitChunks(deps, session);
+      return view(saved, after, findGaps(after, saved.resolutions));
+    }
     if (data.component !== "none") {
       const out = rawCall({ say: data.say, component: data.component, props: data.props });
       if (!out.ok) throw new Refusal(502, "model_output", "That answer came back malformed. Try again.");
