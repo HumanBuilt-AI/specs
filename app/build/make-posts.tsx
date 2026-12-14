@@ -40,7 +40,31 @@ type Made = {
   error?: string;
   /** The written copy and photo, for the backup version if no painting passes. */
   copy?: { slots: Record<TextSlot, string | null>; photo: { src: string; alt: string } | null };
+  /** What it was made from (Dec 14): a quick start's starter kit, or the full kit. */
+  kit?: "starter" | "full";
+  /** The brief it was made from, so a starter piece can be remade with the full kit. */
+  brief?: Brief;
+  /** A remake's original, so the two sit side by side. */
+  remakeOf?: string;
 };
+
+/** Pieces made this visit, kept across the full kit's steps and a reload (the jobs live on the server). */
+const madeKey = (sid: string) => `specs.made.${sid}`;
+function loadMade(sid: string): Made[] {
+  try {
+    const list = JSON.parse(sessionStorage.getItem(madeKey(sid)) ?? "[]") as Made[];
+    return Array.isArray(list) ? list.filter((m) => m && typeof m.id === "string" && !m.stage) : [];
+  } catch {
+    return [];
+  }
+}
+function saveMade(sid: string, made: Made[]) {
+  try {
+    // Photos travel as data URLs; too big to keep, and only the backup version uses them.
+    const slim = made.filter((m) => !m.stage && !m.error && m.copy).map((m) => ({ ...m, copy: m.copy ? { ...m.copy, photo: null } : undefined }));
+    sessionStorage.setItem(madeKey(sid), JSON.stringify(slim));
+  } catch {}
+}
 
 const tokenHex = (css: string, name: string) => css.match(new RegExp(`--${name}:\\s*(#[0-9a-fA-F]{6})`))?.[1] ?? null;
 const INTENT_LABEL: Record<PostIntent, string> = { promo: "Promo", announcement: "Announcement", event: "Event", testimonial: "Testimonial", tip: "Tip" };
@@ -105,7 +129,7 @@ export function BriefForm(props: { brief: Brief; onChange: (b: Brief) => void; o
  * The results screen: the pieces being made and made, the kit to download, and "Make another".
  * A brief from the brief step is made as soon as the kit is ready.
  */
-export default function MakePosts({ sessionId, kitVersion = 0, initialBrief }: { sessionId: string; kitVersion?: number; initialBrief?: Brief | null }) {
+export default function MakePosts({ sessionId, kitVersion = 0, initialBrief, starter = false }: { sessionId: string; kitVersion?: number; initialBrief?: Brief | null; starter?: boolean }) {
   const [kit, setKit] = useState<Kit | null>(null);
   const [kitError, setKitError] = useState<string | null>(null);
   const [photos, setPhotos] = useState<Record<string, string>>({});
@@ -116,7 +140,8 @@ export default function MakePosts({ sessionId, kitVersion = 0, initialBrief }: {
   const [showForm, setShowForm] = useState(!initialBrief);
   const [ready, setReady] = useState(false);
   const madeFirst = useRef(false);
-  const [made, setMade] = useState<Made[]>([]);
+  const [made, setMade] = useState<Made[]>(() => loadMade(sessionId));
+  useEffect(() => saveMade(sessionId, made), [sessionId, made]);
   const [left, setLeft] = useState<number>(LIMITS.postersPerSession);
   const [busy, setBusy] = useState(false);
 
@@ -171,7 +196,7 @@ export default function MakePosts({ sessionId, kitVersion = 0, initialBrief }: {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [ready, initialBrief]);
 
-  async function make(b: Brief) {
+  async function make(b: Brief, remakeOf?: string) {
     if (!kit) return;
     setBusy(true);
     setShowForm(false);
@@ -179,7 +204,12 @@ export default function MakePosts({ sessionId, kitVersion = 0, initialBrief }: {
     const brief = { goal: b.goal.trim(), details: b.details.trim() };
     const chosen = b.format;
     const intent = b.intent;
-    setMade((ms) => [{ id: tempId, uid: tempId, format: chosen, goal: brief.goal, stage: "Writing the words from your kit…" }, ...ms]);
+    const fresh: Made = { id: tempId, uid: tempId, format: chosen, goal: brief.goal, stage: "Writing the words from your kit…", kit: starter ? "starter" : "full", brief: b, ...(remakeOf ? { remakeOf } : {}) };
+    // A remake sits right before its original, so the two read side by side.
+    setMade((ms) => {
+      const at = remakeOf ? ms.findIndex((m) => m.uid === remakeOf) : -1;
+      return at >= 0 ? [...ms.slice(0, at), fresh, ...ms.slice(at)] : [fresh, ...ms];
+    });
     let id = tempId;
     try {
       // The words come from the kit and the brief (plan, then write); the painter only paints them.
@@ -224,10 +254,18 @@ export default function MakePosts({ sessionId, kitVersion = 0, initialBrief }: {
             {made.map((m) => (
               <article key={m.uid} data-post-id={m.id} className="posts-item">
                 <header>
-                  <span className="eyebrow">{OUTPUTS[m.format].label}</span>
+                  <span className="eyebrow">
+                    {OUTPUTS[m.format].label}
+                    {m.kit === "starter" ? " · starter kit" : m.remakeOf ? " · full kit" : ""}
+                  </span>
                   <p className="posts-goal">{m.goal}</p>
                   {m.stage && <Working kind="making" lead={m.stage} />}
                   {m.error && <p className="error small">{m.error}</p>}
+                  {!starter && m.kit === "starter" && m.brief && !made.some((x) => x.remakeOf === m.uid) && (
+                    <button type="button" className="c-btn ghost" onClick={() => void make(m.brief!, m.uid)} disabled={busy || left <= 0}>
+                      Remake with my full kit
+                    </button>
+                  )}
                 </header>
                 {m.copy && (
                   <PosterCard
@@ -260,10 +298,11 @@ export default function MakePosts({ sessionId, kitVersion = 0, initialBrief }: {
 
           <div className="card posts-kit">
             <div>
-              <p className="eyebrow">Your brand kit</p>
+              <p className="eyebrow">{starter ? "Your starter kit" : "Your brand kit"}</p>
               <p>
-                {Object.keys(kit.files).length} files, ready to drop into any AI tool or hand to a freelancer. Everything above is made
-                from it.
+                {starter
+                  ? "Your name, colors and fonts, as files any AI tool can read. The full kit adds your voice, facts and style."
+                  : `${Object.keys(kit.files).length} files, ready to drop into any AI tool or hand to a freelancer. Everything above is made from it.`}
               </p>
             </div>
             <KitDownload slug={kit.businessName.toLowerCase().replace(/[^a-z0-9]+/g, "-").slice(0, 40) || "brand"} name={kit.businessName} files={kit.files} />

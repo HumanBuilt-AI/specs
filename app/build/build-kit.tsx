@@ -748,13 +748,13 @@ export default function BuildKit({ siteKey }: { siteKey: string }) {
             </h2>
             <StartOver onConfirm={startOver} />
           </div>
-          <MakePosts sessionId={sessionId} kitVersion={kitVersion} initialBrief={brief.goal.trim() ? brief : null} />
+          <MakePosts sessionId={sessionId} kitVersion={kitVersion} initialBrief={brief.goal.trim() ? brief : null} starter />
           <div className="card full-kit-offer">
             <p>
               <strong>This was made from your name, colors and fonts only.</strong> Build your full kit and Specs reads your files for your voice, your facts and your style, then
               uses them on everything you make. Your logo and photo are already in.
             </p>
-            <button type="button" onClick={() => setStage(sessionId, "photos")}>
+            <button type="button" onClick={() => (setBrief(EMPTY_BRIEF), setStage(sessionId, "photos"))}>
               Build my full kit
             </button>
           </div>
