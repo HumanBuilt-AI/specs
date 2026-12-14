@@ -16,7 +16,7 @@ import { LOGO_ACCEPT, canvasReadsTrue, isSvg, logoProblem, prepareImage } from "
  * interstitials", not one long page). "made" is the results screen; "built" is the old name
  * for it, kept so a tab from before still restores.
  */
-export type SetupStage = "photos" | "logo" | "colors" | "fonts" | "references" | "brief" | "made";
+export type SetupStage = "quick" | "photos" | "logo" | "colors" | "fonts" | "references" | "brief" | "made";
 export const SETUP_STEPS: { id: Exclude<SetupStage, "made">; name: string; why: string }[] = [
   { id: "photos", name: "Your files", why: "The more Specs reads, the less it guesses. It starts reading the moment you continue." },
   { id: "logo", name: "Logo", why: "This exact file goes on everything you make. Specs never redraws it." },
@@ -24,6 +24,11 @@ export const SETUP_STEPS: { id: Exclude<SetupStage, "made">; name: string; why: 
   { id: "fonts", name: "Fonts", why: "Every word Specs sets is set in these." },
   { id: "references", name: "References", why: "Optional. Specs borrows their texture and print, never their words or logos." },
   { id: "brief", name: "The brief", why: "Specs only uses facts you give it here or in your files. Nothing is made up." },
+];
+/** Quick start (Dec 14): two steps to a first piece, with the full kit any time after. */
+export const QUICK_STEPS: typeof SETUP_STEPS = [
+  { id: "quick", name: "Your business", why: "Enough for a first piece. Build your full kit any time after, from the same files, and Specs gets your voice and style too." },
+  { id: "brief", name: "The brief", why: "Specs only uses facts you give it here. Nothing is made up." },
 ];
 
 /** Same name and size: the same file dropped twice. */
@@ -57,18 +62,19 @@ export function StartOver({ onConfirm }: { onConfirm: () => void }) {
  * One step on its own screen: a progress bar, which step this is and why it matters, the step
  * itself, then Back. Each step slides in when it opens (keyed by the stage).
  */
-export function StepShell(props: { stage: Exclude<SetupStage, "made">; onBack?: () => void; onStartOver: () => void; reading?: { done: number; total: number }; children: ReactNode }) {
-  const at = SETUP_STEPS.findIndex((s) => s.id === props.stage);
-  const step = SETUP_STEPS[at]!;
+export function StepShell(props: { stage: Exclude<SetupStage, "made">; quick?: boolean; onBack?: () => void; onStartOver: () => void; reading?: { done: number; total: number }; children: ReactNode }) {
+  const SETUP_STEPS_HERE = props.quick ? QUICK_STEPS : SETUP_STEPS;
+  const at = SETUP_STEPS_HERE.findIndex((s) => s.id === props.stage);
+  const step = SETUP_STEPS_HERE[at]!;
   const { reading } = props;
   return (
     <section className="step-shell" key={props.stage} aria-label={step.name}>
-      <div className="step-progress" role="progressbar" aria-valuemin={1} aria-valuemax={SETUP_STEPS.length} aria-valuenow={at + 1} aria-label={`Step ${at + 1} of ${SETUP_STEPS.length}`}>
-        <span style={{ width: `${((at + 1) / SETUP_STEPS.length) * 100}%` }} />
+      <div className="step-progress" role="progressbar" aria-valuemin={1} aria-valuemax={SETUP_STEPS_HERE.length} aria-valuenow={at + 1} aria-label={`Step ${at + 1} of ${SETUP_STEPS_HERE.length}`}>
+        <span style={{ width: `${((at + 1) / SETUP_STEPS_HERE.length) * 100}%` }} />
       </div>
       <div className="step-top">
         <p className="eyebrow">
-          Step {at + 1} of {SETUP_STEPS.length} · {step.name}
+          {props.quick ? "Quick start · " : ""}Step {at + 1} of {SETUP_STEPS_HERE.length} · {step.name}
         </p>
         <StartOver onConfirm={props.onStartOver} />
       </div>

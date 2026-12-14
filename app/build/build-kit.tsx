@@ -13,7 +13,9 @@ import { call, callPatiently, pool, sendForm, type ApiError } from "../lib/api.t
 import { prepareImage } from "../lib/images.ts";
 import { ReferencesStep } from "./references-step.tsx";
 import { ColorsStep, FontsStep, LogoStep, PhotosStep, StartOver, StepShell, addFiles, sameFile, type SetupStage } from "./setup-steps.tsx";
-import { guessPurpose, notesPicks, type DocPurpose, type PaletteRole } from "../../core/picks.ts";
+import { guessPurpose, notesPicks, paletteCandidates, suggestPalette, type DocPurpose, type PaletteRole } from "../../core/picks.ts";
+import { QuickStep, type QuickAnswers } from "./quick-start.tsx";
+import type { Starter } from "../../core/starter.ts";
 import { Turnstile } from "../lib/turnstile.tsx";
 import Intake from "./intake.tsx";
 import type { IntakeChunks } from "../../core/intake.ts";
@@ -33,6 +35,8 @@ type Kit = {
   extraction: { locked: boolean; reads: Record<string, CallState>; targets: Record<string, CallState> };
   evidence: { uploadId: string; upload: string; evidence: Evidence }[];
   chunks: ChunkRecord[];
+  /** A quick start's name and line (core/starter.ts), or null. */
+  starter?: Starter | null;
 };
 
 const SESSION_KEY = "specs.sessionId";
@@ -80,6 +84,9 @@ export default function BuildKit({ siteKey }: { siteKey: string }) {
   const [working, setWorking] = useState(false);
   // The text of the owner's text files, read in the browser at step 1, for the colors and fonts they name.
   const [docText, setDocText] = useState("");
+  // A quick start: the name and line the starter kit is made from, and the files already sent with it.
+  const [starter, setStarter] = useState<Starter | null>(null);
+  const quickSent = useRef(new Set<File>());
 
   // What the server knows.
   const [uploads, setUploads] = useState<Upload[]>([]);
@@ -106,6 +113,7 @@ export default function BuildKit({ siteKey }: { siteKey: string }) {
     setTargets(kit.extraction.targets);
     setEvidence(Object.fromEntries(kit.evidence.map((e) => [e.uploadId, e.evidence])));
     setChunks(Object.fromEntries(kit.chunks.map((c) => [c.target, c])));
+    setStarter(kit.starter ?? null);
   }, []);
 
   const setStage = useCallback((sid: string, next: SetupStage) => {
@@ -134,7 +142,7 @@ export default function BuildKit({ siteKey }: { siteKey: string }) {
         // Old names: "words" became References, "built" (the long page) became the results screen.
         const stageSaved = savedStage === "words" ? "references" : savedStage === "built" ? "made" : (savedStage as SetupStage | null);
         // The brief itself isn't kept across a reload, so a reload there shows the brief again.
-        const next: SetupStage = stageSaved ?? (begun || kit.uploads.length ? "made" : "photos");
+        const next: SetupStage = stageSaved ?? (begun || kit.uploads.length || kit.starter ? "made" : "photos");
         setStageState(next === "photos" && kit.uploads.length ? "colors" : next);
         return loadKit(saved!);
       })
@@ -156,13 +164,13 @@ export default function BuildKit({ siteKey }: { siteKey: string }) {
     window.location.reload();
   }
 
-  async function start() {
+  async function start(mode: "quick" | "kit" = "kit") {
     setError(null);
     setBusy("Starting a session…");
     try {
       const d = await call<{ sessionId: string }>("/api/session", { turnstileToken: token });
       setSessionId(d.sessionId);
-      setStage(d.sessionId, "photos");
+      setStage(d.sessionId, mode === "quick" ? "quick" : "photos");
       try {
         sessionStorage.setItem(SESSION_KEY, d.sessionId);
       } catch {}
@@ -232,12 +240,13 @@ export default function BuildKit({ siteKey }: { siteKey: string }) {
       })(),
     );
   };
-  const sendUpload = async (sid: string, fields: Record<string, string | Blob>, thumb?: Blob) => {
+  /** `read`: start reading it now. A quick start's files wait, and are read if the full kit is built. */
+  const sendUpload = async (sid: string, fields: Record<string, string | Blob>, thumb?: Blob, read = true) => {
     const d = await sendForm<{ upload: Upload }>("/api/uploads", { sessionId: sid, ...fields });
     if (thumb) setThumbs((t) => ({ ...t, [d.upload.id]: URL.createObjectURL(thumb) }));
     setUploads((u) => [...u, d.upload]);
     // Font files aren't read; posts use them as they are.
-    if (d.upload.kind !== "font") readSoon(sid, d.upload);
+    if (d.upload.kind !== "font" && read) readSoon(sid, d.upload);
     return d.upload;
   };
   /** Runs each upload; one that won't go up (an odd format, a refused size) never stops the rest. */
@@ -268,7 +277,7 @@ export default function BuildKit({ siteKey }: { siteKey: string }) {
     if (logoFile && logoFile !== logo) setLogo(logoFile);
     // The website is the slowest read, so it goes up first and is read while the owner works on.
     const problems = url.trim() && !uploads.some((u) => u.kind === "url") ? await each([url.trim()], (u) => sendUpload(sid, { kind: "url", url: u })) : [];
-    problems.push(...await each(photos.filter((p) => p !== logoFile), async (f) => {
+    problems.push(...await each(photos.filter((p) => p !== logoFile && !quickSent.current.has(p)), async (f) => {
       setBusy(`Shrinking and uploading ${f.name}…`);
       const { file, colors } = await prepareImage(f, "image");
       const up = await sendUpload(sid, { kind: "image", file, colors: JSON.stringify(colors) }, file);
@@ -290,6 +299,51 @@ export default function BuildKit({ siteKey }: { siteKey: string }) {
     if (logoFile && !uploads.some((u) => u.kind === "logo")) return setStage(sid, "logo");
     setStage(sid, "colors");
     draftEarly(sid);
+  }
+
+  /**
+   * Quick start: the logo and photo go up (not read yet: that's for the full kit), their colors
+   * become the palette, and the name and line make the starter kit. No model call.
+   */
+  async function submitQuick(a: QuickAnswers) {
+    if (!sessionId) return;
+    const sid = sessionId;
+    setError(null);
+    const sent: Upload[] = [];
+    const problems: string[] = [];
+    if (a.logo && !uploads.some((u) => u.kind === "logo")) {
+      setBusy(`Preparing ${a.logo.name}…`);
+      problems.push(...(await each([a.logo], async (f) => {
+        const { file, colors } = await prepareImage(f, "logo");
+        sent.push(await sendUpload(sid, { kind: "logo", file, colors: JSON.stringify(colors) }, file, false));
+        quickSent.current.add(f);
+        setLogo(f);
+      })));
+    }
+    if (a.photo && !quickSent.current.has(a.photo)) {
+      setBusy(`Shrinking and uploading ${a.photo.name}…`);
+      problems.push(...(await each([a.photo], async (f) => {
+        const { file, colors } = await prepareImage(f, "image");
+        const up = await sendUpload(sid, { kind: "image", file, colors: JSON.stringify(colors) }, file, false);
+        sent.push(up);
+        quickSent.current.add(f);
+        setPhotos((p) => addFiles(p, [f], LIMITS.imageCount));
+        setHeroes([0]);
+        await savePicks(sid, { heroes: [up.id] });
+      })));
+    }
+    setBusy("Making your starter kit…");
+    const sources = [...uploads, ...sent].filter((u) => (u.kind === "logo" || u.kind === "image") && u.colors?.length).map((u) => ({ kind: u.kind as "logo" | "image", colors: u.colors! }));
+    const suggested = suggestPalette(paletteCandidates(sources));
+    if (suggested.length) {
+      setPalette(suggested);
+      problems.push(...(await each([suggested], (p) => savePicks(sid, { palette: p }))));
+    }
+    const s: Starter = { name: a.name, ...(a.what ? { what: a.what } : {}) };
+    problems.push(...(await each([s], (x) => call("/api/session/starter", { sessionId: sid, starter: x }).then(() => setStarter(x)))));
+    setBusy(null);
+    if (problems.length) return setError(problems.join(" "));
+    setStage(sid, "brief");
   }
 
   /** Step 2: the logo goes up as the owner saw it (its flat background cleared unless they kept it). */
@@ -432,6 +486,8 @@ export default function BuildKit({ siteKey }: { siteKey: string }) {
   // ---------- view ----------
 
   const started = stage === "brief" || stage === "made";
+  // A quick start with no full kit begun yet: pieces come from the starter kit (core/starter.ts).
+  const quickMode = !!starter && Object.keys(targets).length === 0 && !working;
   const photoReads = uploads.filter((u) => u.kind !== "font");
   const colorSources = useMemo(() => uploads.filter((u) => (u.kind === "logo" || u.kind === "image") && u.colors?.length).map((u) => ({ kind: u.kind as "logo" | "image", colors: u.colors! })), [uploads]);
   const uploadedFonts = useMemo(() => uploads.filter((u) => u.kind === "font" && u.family).map((u) => ({ family: u.family!, file: fontFiles[u.family!] })), [uploads, fontFiles]);
@@ -502,9 +558,15 @@ export default function BuildKit({ siteKey }: { siteKey: string }) {
               <>
                 <p className="muted small">A quick check that you&rsquo;re a person, then you can start.</p>
                 <Turnstile siteKey={siteKey} onToken={onToken} />
-                <button onClick={start} disabled={!token || !!busy}>
-                  Start
-                </button>
+                <div className="welcome-doors">
+                  <button onClick={() => start("quick")} disabled={!token || !!busy}>
+                    Make something now
+                  </button>
+                  <button className="quiet" onClick={() => start("kit")} disabled={!token || !!busy}>
+                    Build my brand kit
+                  </button>
+                </div>
+                <p className="muted small">Make something now: your name, a line, a logo and a photo, and a first piece in about a minute. Build the full kit any time after.</p>
               </>
             ) : (
               <p className="muted">{STATE_TEXT[generation] ?? "Checking…"}</p>
@@ -513,6 +575,11 @@ export default function BuildKit({ siteKey }: { siteKey: string }) {
         </section>
       )}
 
+      {sessionId && stage === "quick" && (
+        <StepShell stage="quick" quick onStartOver={startOver}>
+          <QuickStep busy={!!busy} initial={{ name: starter?.name, what: starter?.what, logo, photo: photos[0] ?? null }} onDone={(a) => void submitQuick(a)} onError={setError} />
+        </StepShell>
+      )}
       {sessionId && stage === "photos" && (
         <StepShell stage="photos" onStartOver={startOver}>
         <PhotosStep
@@ -653,17 +720,19 @@ export default function BuildKit({ siteKey }: { siteKey: string }) {
         </StepShell>
       )}
       {sessionId && stage === "brief" && (
-        <StepShell stage="brief" onBack={back("references")} onStartOver={startOver} reading={readingNow}>
+        <StepShell stage="brief" quick={quickMode} onBack={back(quickMode ? "quick" : "references")} onStartOver={startOver} reading={quickMode ? undefined : readingNow}>
           <BriefForm brief={brief} onChange={setBrief} onSubmit={() => setStage(sessionId, "made")} submitLabel="Make it" />
-          <button type="button" className="quiet" onClick={() => (setBrief(EMPTY_BRIEF), setStage(sessionId, "made"))}>
-            Skip for now and see my kit
-          </button>
+          {!quickMode && (
+            <button type="button" className="quiet" onClick={() => (setBrief(EMPTY_BRIEF), setStage(sessionId, "made"))}>
+              Skip for now and see my kit
+            </button>
+          )}
         </StepShell>
       )}
 
       {busy && <Working kind="reading" lead={busy} />}
       {error && <p className="error">{error}</p>}
-      {stalled && sessionId && (
+      {stalled && !quickMode && sessionId && (
         <div className="card resume">
           <p>Your uploads are here, but the kit stopped before it was finished.</p>
           {Object.values(failures).find(Boolean) && <p className="muted small">Why: {Object.values(failures).find(Boolean)}</p>}
@@ -671,7 +740,27 @@ export default function BuildKit({ siteKey }: { siteKey: string }) {
         </div>
       )}
 
-      {sessionId && stage === "made" && (
+      {sessionId && stage === "made" && quickMode && (
+        <section className="made step-shell">
+          <div className="reveal-head">
+            <h2 className="reveal-title">
+              {starter!.name}, <span>from a starter kit.</span>
+            </h2>
+            <StartOver onConfirm={startOver} />
+          </div>
+          <MakePosts sessionId={sessionId} kitVersion={kitVersion} initialBrief={brief.goal.trim() ? brief : null} />
+          <div className="card full-kit-offer">
+            <p>
+              <strong>This was made from your name, colors and fonts only.</strong> Build your full kit and Specs reads your files for your voice, your facts and your style, then
+              uses them on everything you make. Your logo and photo are already in.
+            </p>
+            <button type="button" onClick={() => setStage(sessionId, "photos")}>
+              Build my full kit
+            </button>
+          </div>
+        </section>
+      )}
+      {sessionId && stage === "made" && !quickMode && (
         <section className="made step-shell">
           <div className="reveal-head">
             <h2 className="reveal-title">

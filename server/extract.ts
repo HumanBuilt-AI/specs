@@ -237,7 +237,7 @@ export async function getKit(req: Request, deps: Deps) {
     const rec = (await deps.kv.get<ChunkRecord>(chunkKey(session.id, t)))?.value;
     if (rec) chunks.push(rec);
   }
-  return json({ uploads: session.uploads, extraction: ex, evidence: notes, chunks });
+  return json({ uploads: session.uploads, extraction: ex, evidence: notes, chunks, starter: session.starter ?? null });
 }
 
 // ---------- the owner's edits ----------
