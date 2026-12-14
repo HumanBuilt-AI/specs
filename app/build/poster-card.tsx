@@ -15,7 +15,7 @@ import { Working } from "../ui/working.tsx";
 import { Thumb } from "./bold-version.tsx";
 import { logoOnBackground } from "../lib/logo.ts";
 
-type Attempt = { n: number; quality?: "low" | "high"; pass: boolean; problems: string[]; model: string; seconds: number };
+type Attempt = { n: number; quality?: "low" | "high"; pass: boolean; problems: string[]; masked?: boolean; model: string; seconds: number };
 export type PosterB = { html: string; css: string; usesPhoto: boolean; rationale: { decision: string; choice: string; reason: string; cites: string[] }[]; plateMediaType: string };
 type Job = {
   status: "painting" | "checking" | "done" | "fallback" | "b_ready" | "failed";
@@ -249,7 +249,8 @@ export function PosterCard(props: {
   const Label = OUTPUTS[format].label;
 
   if (job.status === "done") {
-    const repainted = job.attempts.some((a) => a.n === 3);
+    const repainted = job.attempts.some((a) => a.n >= 3);
+    const repairedInPlace = job.attempts.some((a) => a.n === job.result?.attempt && a.masked);
     const quickWon = job.result?.attempt === 1;
     return (
       <figure className="poster-result">
@@ -260,7 +261,7 @@ export function PosterCard(props: {
           <b>Your {label}</b>
           <span className="muted small">
             Painted with an image model, with your real logo set on top. Every word and your photo were checked against the kit.
-            {quickWon ? " The detailed version missed a check, so this is the quick one." : repainted ? " The first painting missed a check, so it was repainted." : ""}
+            {quickWon ? " The detailed version missed a check, so this is the quick one." : repairedInPlace ? " The first painting missed a check, so just that part was repainted." : repainted ? " The first painting missed a check, so it was repainted." : ""}
           </span>
           {image && (
             <a className="c-btn" href={image} download={file}>
