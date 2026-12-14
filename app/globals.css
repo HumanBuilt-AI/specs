@@ -546,6 +546,13 @@ main.kitpage .kitpage-lede { max-width: 42rem; }
 .output-choice[aria-checked="true"] .output-thumb { background: var(--ink, currentColor); opacity: 0.85; }
 .c-seg-optional { opacity: 0.85; }
 .bold-thumb[data-first-look] img { filter: saturate(0.9); }
+/* An output painting (Scott, Dec 14): a soft band of light sweeps across the box, and the working line sits inset from the rounded corner. Still under reduced motion. */
+.paint-wait { position: absolute; inset: 0; padding: var(--s5); display: flex; align-items: flex-start; }
+.paint-wait .working { position: relative; }
+.paint-sheen { position: absolute; inset: 0; overflow: hidden; pointer-events: none; border-radius: inherit; }
+.paint-sheen::before { content: ""; position: absolute; top: -20%; bottom: -20%; left: 0; width: 45%; background: linear-gradient(90deg, transparent 0%, color-mix(in srgb, var(--ink) 6%, transparent) 50%, transparent 100%); transform: translateX(-120%) skewX(-12deg); animation: paint-sheen 2.6s cubic-bezier(.45,.05,.35,1) infinite; }
+@keyframes paint-sheen { from { transform: translateX(-120%) skewX(-12deg); } to { transform: translateX(340%) skewX(-12deg); } }
+@media (prefers-reduced-motion: reduce) { .paint-sheen::before { animation: none; opacity: 0; } }
 @media (max-width: 520px) { .output-thumb { height: 72px; } .output-choice { padding: var(--s2) 6px; } }
 @media (prefers-reduced-motion: reduce) { .output-choice, .output-thumb { transition: none; } .output-choice:hover { transform: none; } }
 
