@@ -1,6 +1,7 @@
 // Nano Banana 3 (gemini-nano-banana-3) through the Gemini API's Interactions endpoint (Dec 14).
-// One job here: a masked edit, where the model may change only the white area of a black-and-white
-// mask, so a poster that failed one check is repaired in place instead of repainted whole. The
+// Two jobs. A masked edit, where the model may change only the white area of a black-and-white
+// mask, so a poster that failed one check is repaired in place instead of repainted whole. And an
+// upscale, for the 11x17 poster's print copy (image in, no text: a prompt is refused). The
 // caller passes the key; nothing here reads, stores or logs it. Request shape from Google's Nano
 // Banana 3 developer guide (Dec 2026): the base image and the mask are labeled by an image_metadata
 // annotation, the mask must be a lossless PNG the same size as the base, and the base must be opaque.
@@ -11,6 +12,8 @@ const ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/interactions"
 
 /** The worst a masked repair can cost: the 2K price, in case the model answers bigger than asked. */
 export const NB3_REPAIR_WORST_USD = NB3.usdPerImage["2K"]!;
+/** The worst a print copy can cost: the 8K price, in case the model answers bigger than asked. */
+export const NB3_PRINT_WORST_USD = NB3.usdPerImage["8K"]!;
 
 type Block = { type?: string; data?: string; mime_type?: string; mimeType?: string; content?: Block[] };
 type Answer = { error?: { message?: string }; output_image?: Block; outputs?: Block[]; steps?: { type?: string; content?: Block[] }[] };
@@ -66,4 +69,35 @@ export async function maskEdit(opts: {
   const img = imageOf(json);
   if (!img) return { ok: false, model, error: `${model} returned no image`, billed: true };
   return { ok: true, model, mediaType: img.mediaType, base64: img.base64, usd: NB3.usdPerImage[NB3.repairSize] ?? NB3_REPAIR_WORST_USD, seconds };
+}
+
+/** Upscales one image to NB3.printSize. Text isn't allowed with the upscale task, so only the image goes. */
+export async function upscale(opts: { apiKey: string; image: string; mediaType: string; timeoutMs?: number; fetchImpl?: typeof fetch }): Promise<SketchResult> {
+  const doFetch = opts.fetchImpl ?? fetch;
+  const model = NB3.model;
+  const started = Date.now();
+  let res: Response;
+  try {
+    res = await doFetch(ENDPOINT, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-goog-api-key": opts.apiKey },
+      body: JSON.stringify({
+        model,
+        input: [{ type: "image", mime_type: opts.mediaType, data: opts.image }],
+        response_modalities: ["image"],
+        response_format: { type: "image", mime_type: "image/jpeg", image_size: NB3.printSize },
+        generation_config: { image_config: { task: "upscale" } },
+      }),
+      // Google suggests five minutes for 4K and 8K.
+      signal: AbortSignal.timeout(opts.timeoutMs ?? 300_000),
+    });
+  } catch (err) {
+    return { ok: false, model, error: `${model}: ${err instanceof Error ? err.name : "request failed"}`, billed: true };
+  }
+  const seconds = Math.round((Date.now() - started) / 1000);
+  const json = (await res.json().catch(() => ({}))) as Answer;
+  if (!res.ok) return { ok: false, model, error: `${model}: ${res.status} ${json.error?.message ?? ""}`.trim(), billed: false };
+  const img = imageOf(json);
+  if (!img) return { ok: false, model, error: `${model} returned no image`, billed: true };
+  return { ok: true, model, mediaType: img.mediaType, base64: img.base64, usd: NB3.usdPerImage[NB3.printSize] ?? NB3_PRINT_WORST_USD, seconds };
 }

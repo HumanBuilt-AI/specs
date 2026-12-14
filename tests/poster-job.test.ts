@@ -202,6 +202,41 @@ test("a masked repair that answers the wrong size falls back to the whole repain
   assert.equal(attempts.some((a) => a.masked), false, "a failed masked call leaves no attempt");
 });
 
+test("a finished 11x17 poster gets a 4K print copy, served in parts; other outputs don't", async () => {
+  const big = Buffer.alloc(5 * 1024 * 1024, 9);
+  const sent: { image: string; mediaType: string }[] = [];
+  const upscale: NonNullable<Repair["upscale"]> = async (o) => {
+    sent.push({ image: o.image, mediaType: o.mediaType });
+    return { ok: true, model: "gemini-nano-banana-3", mediaType: "image/jpeg", base64: big.toString("base64"), usd: 0.113, seconds: 18 };
+  };
+  const { deps, sessionId, postId, start, status } = await setup({ format: "poster", repair: { geminiKey: "gemini-test-key", upscale } });
+  await start();
+  const job = await status();
+  assert.equal(job.status, "done");
+  assert.deepEqual(job.print, { status: "ready", mediaType: "image/jpeg", parts: 2, seconds: 18 });
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0]!.image, pngFor("final"), "the checked painting is what gets upscaled");
+  const part = async (n: number) => run(() => posterImage(jsonReq("/api/posters/image", { sessionId, postId, which: "print", part: n }), deps));
+  const joined = Buffer.concat([Buffer.from(await (await part(0)).arrayBuffer()), Buffer.from(await (await part(1)).arrayBuffer())]);
+  assert.ok(joined.equals(big));
+  assert.equal((await part(2)).status, 404);
+
+  const story = await setup({ format: "story", repair: { geminiKey: "gemini-test-key", upscale } });
+  await story.start();
+  assert.equal((await story.status()).print, undefined);
+  assert.equal(sent.length, 1);
+});
+
+test("a print copy that fails leaves the poster done", async () => {
+  const upscale: NonNullable<Repair["upscale"]> = async () => ({ ok: false, model: "gemini-nano-banana-3", error: "400 bad", billed: false });
+  const { start, status, deps, sessionId, postId } = await setup({ format: "poster", repair: { geminiKey: "gemini-test-key", upscale } });
+  await start();
+  const job = await status();
+  assert.equal(job.status, "done");
+  assert.deepEqual(job.print, { status: "failed" });
+  assert.equal((await run(() => posterImage(jsonReq("/api/posters/image", { sessionId, postId, which: "print" }), deps))).status, 404);
+});
+
 test("when both finals fail, a first look that passed becomes the result", async () => {
   const painted = () => ({ logo: "redrawn" as const, logo_count: 1 });
   const { start, status } = await setup({ reads: { final: painted, repaint: painted } });
