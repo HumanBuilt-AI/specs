@@ -23,12 +23,14 @@ import { parseBody, id, type Deps } from "./handlers.ts";
 import { update, type KV } from "./store.ts";
 
 export type PosterAttempt = {
-  /** 1 the quick first look, 2 the final, 3 the final's repaint. */
+  /** 1 the quick first look, 2 the final, then the final's repairs: 3 a masked repair or the whole repaint, 4 the whole repaint after a masked repair missed. */
   n: number;
   quality?: "low" | "high";
   pass: boolean;
   /** Plain sentences from core/poster.ts, for the repaint and the owner's notes. Empty on a pass. */
   problems: string[];
+  /** A masked repair (Nano Banana 3): only the failed areas were repainted. */
+  masked?: boolean;
   /** On a repaint: what it fixed, what it left, and anything it broke, against the painting it repaired. */
   repair?: { fixed: string[]; unresolved: string[]; introduced: string[] };
   model: string;

@@ -3,14 +3,19 @@
 // repeated trigger (Netlify retries a failed background run) does nothing and spends nothing.
 //
 // Paint (prompts/poster-full.md, the OpenAI image model; the logo spot left as plain paper) → read back (prompts/read-back.md, Claude)
-// → judge in code (core/poster.ts). A failed check gets one repaint told what failed; a second
-// fail ends in "fallback". Nothing the checks haven't passed is ever served.
+// → judge in code (core/poster.ts). A failed check is first repaired in place where it can be pinned
+// to an area (Nano Banana 3 mask edit, prompts/mask-repair.md: only that area changes), then gets
+// one whole repaint told what failed; a fail after that ends in "fallback". Nothing the checks
+// haven't passed is ever served.
 import "server-only";
 import { ComposeSchema, TEXT_SLOTS, type Composition } from "../core/compose.ts";
 import { checkBold, fillEchoes } from "../core/bold.ts";
 import { asData, fillPrompt } from "../core/prompts.ts";
-import { PosterReadSchema, judgePoster, logoSpotWords, repaintNote, repairReport, type PosterVerdict } from "../core/poster.ts";
+import { PosterReadSchema, judgePoster, logoSpotWords, maskPlan, maskRepairNote, repaintNote, repairReport, type MaskRect, type PosterRead, type PosterVerdict } from "../core/poster.ts";
 import { paintOpenAI, OPENAI_WORST_USD } from "../core/image-openai.ts";
+import { maskEdit, NB3_REPAIR_WORST_USD } from "../core/nb3.ts";
+import type { SketchResult } from "../core/sketch.ts";
+import { decodePng, encodePng, pngSize } from "./png.ts";
 import type { Image } from "../core/claude.ts";
 import { CONTENT } from "./generated/content.ts";
 import { guardedCall, type Deps } from "./handlers.ts";
@@ -23,9 +28,11 @@ import { OUTPUTS, canvasWords, keptWidth, type OutputFormat } from "../core/outp
 
 /** The painter, swappable in tests. Real runs use paintOpenAI. */
 export type Paint = typeof paintOpenAI;
+/** The masked repair (Nano Banana 3), swappable in tests. Without a Gemini key there's no masked repair. */
+export type Repair = { geminiKey?: string; maskEdit?: typeof maskEdit };
 
 /** Runs a poster job. Never throws: failures are written to the job for the browser. */
-export async function runPoster(deps: Deps, t: PosterTrigger, openaiKey: string | undefined, paint: Paint = paintOpenAI): Promise<void> {
+export async function runPoster(deps: Deps, t: PosterTrigger, openaiKey: string | undefined, paint: Paint = paintOpenAI, repair: Repair = {}): Promise<void> {
   const job = await loadPosterJob(deps.kv, t.sessionId, t.postId);
   if (!job || job.token !== t.token) return; // not a job we started
   let claimed = false;
@@ -37,7 +44,7 @@ export async function runPoster(deps: Deps, t: PosterTrigger, openaiKey: string 
   if (!claimed) return;
   try {
     if (!openaiKey) throw new Error("OPENAI_API_KEY isn't set.");
-    await paintAndCheck(deps, t, openaiKey, paint);
+    await paintAndCheck(deps, t, openaiKey, paint, repair);
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     console.error("Poster failed:", message);
@@ -47,7 +54,7 @@ export async function runPoster(deps: Deps, t: PosterTrigger, openaiKey: string 
   }
 }
 
-async function paintAndCheck(deps: Deps, t: PosterTrigger, apiKey: string, paint: Paint) {
+async function paintAndCheck(deps: Deps, t: PosterTrigger, apiKey: string, paint: Paint, repair: Repair) {
   const x = await inputs(deps, t);
   const set = (change: (j: PosterJob) => PosterJob) => updatePosterJob(deps.kv, t.sessionId, t.postId, change);
   const format: OutputFormat = (await loadPosterJob(deps.kv, t.sessionId, t.postId))?.format ?? (x.aspect === "1:1" ? "square" : "poster");
@@ -67,8 +74,8 @@ async function paintAndCheck(deps: Deps, t: PosterTrigger, apiKey: string, paint
   ].join("\n");
   const spot = logoSpotWords(keptWidth(format));
 
-  /** One take: paint, store, read back, judge. Returns the attempt (and keeps the verdict for a repaint). */
-  const take = async (n: number, quality: "low" | "high", note: string, repairing?: { painting: Image; problems: string[] }) => {
+  /** One take: paint (or repair in place), store, read back, judge. Returns the attempt (and keeps the verdict for a repaint). */
+  const take = async (n: number, quality: "low" | "high", note: string, repairing?: { painting: Image; problems: string[] }, masked?: { rects: MaskRect[]; verdict: PosterVerdict }) => {
     const list = repairing ? `${imageList}\n${images.length + 1}. The last painting, which missed the checks in the take note: keep it, and change only what's listed.` : imageList;
     const filled = fillPrompt("poster-full", CONTENT.prompts["poster-full"], {
       business_name: business,
@@ -81,9 +88,17 @@ async function paintAndCheck(deps: Deps, t: PosterTrigger, apiKey: string, paint
       take_note: note,
       logo_spot: spot,
     });
-    const reservation = await reserve(deps.kv, deps.settings, deps.now(), OPENAI_WORST_USD);
-    const r = await paint({ apiKey, text: `${filled.system}\n\n${filled.user}`, images: repairing ? [...images, repairing.painting] : images, aspect: format === "square" ? "1:1" : "4:5", size: OUTPUTS[format].size, quality, timeoutMs: 240_000 });
-    await settle(deps.kv, reservation, r.ok ? r.usd : r.billed ? OPENAI_WORST_USD : 0);
+    let r: SketchResult;
+    if (masked && repairing) {
+      const worst = NB3_REPAIR_WORST_USD;
+      const reservation = await reserve(deps.kv, deps.settings, deps.now(), worst);
+      r = await repairInPlace(repair, repairing.painting.base64, masked.rects, { business_name: business, copy, problems: maskRepairNote(masked.verdict) });
+      await settle(deps.kv, reservation, r.ok ? r.usd : r.billed ? worst : 0);
+    } else {
+      const reservation = await reserve(deps.kv, deps.settings, deps.now(), OPENAI_WORST_USD);
+      r = await paint({ apiKey, text: `${filled.system}\n\n${filled.user}`, images: repairing ? [...images, repairing.painting] : images, aspect: format === "square" ? "1:1" : "4:5", size: OUTPUTS[format].size, quality, timeoutMs: 240_000 });
+      await settle(deps.kv, reservation, r.ok ? r.usd : r.billed ? OPENAI_WORST_USD : 0);
+    }
     if (!r.ok) throw new Error(`The image model didn't paint the ${OUTPUTS[format].label.toLowerCase()}: ${r.error}`);
     const bytes = Buffer.from(r.base64, "base64");
     await deps.kv.putBytes(posterImageKey(t.sessionId, t.postId, n), bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer, { attempt: n, mediaType: r.mediaType });
@@ -102,7 +117,7 @@ async function paintAndCheck(deps: Deps, t: PosterTrigger, apiKey: string, paint
     const read = await guardedCall(deps, "read_back", { ...rb, images: checkImages }, PosterReadSchema);
     const verdict = judgePoster(read.data, copyList, { photoGiven: Boolean(x.photo), logoGiven: Boolean(x.logo), logoByCode: Boolean(x.logo) });
     const problems = verdict.problems.slice(0, 12).map((p) => p.slice(0, 300));
-    const attempt: PosterAttempt = { n, quality, pass: verdict.pass, problems, ...(repairing ? { repair: repairReport(repairing.problems, problems) } : {}), model: r.model, seconds: r.seconds };
+    const attempt: PosterAttempt = { n, quality, pass: verdict.pass, problems, ...(repairing ? { repair: repairReport(repairing.problems, problems) } : {}), ...(masked ? { masked: true } : {}), model: r.model, seconds: r.seconds };
     const media = r.mediaType;
     // A first look that passed is shown while the final is still painting; the final replaces it.
     await set((j) => ({
@@ -111,7 +126,7 @@ async function paintAndCheck(deps: Deps, t: PosterTrigger, apiKey: string, paint
       ...(verdict.pass && quality === "low" && j.status !== "done" ? { firstLook: { attempt: n, mediaType: media } } : {}),
       stage: j.status === "done" ? j.stage : quality === "low" ? "Painting the final version" : "Checking the final version",
     }));
-    return { attempt, verdict, mediaType: media, painting: { ...poster, label: "The last painting." } };
+    return { attempt, verdict, read: read.data as PosterRead, mediaType: media, painting: { ...poster, label: "The last painting." } };
   };
 
   // The quick take (about 20 s) and the final (about 35 s) paint side by side (Nov 27 speed run 2:
@@ -123,13 +138,33 @@ async function paintAndCheck(deps: Deps, t: PosterTrigger, apiKey: string, paint
     return;
   }
   if (quick.status === "rejected" && final.status === "rejected") throw final.reason;
-  // The final missed a check: one repaint told what failed. The first look stays up meanwhile.
+  // The final missed a check. The first look stays up meanwhile.
   const missed = final.status === "fulfilled" ? final.value.verdict : null;
-  await set((j) => ({ ...j, status: "painting", stage: "Repainting what didn't pass" }));
   const repairing = final.status === "fulfilled" ? { painting: final.value.painting, problems: final.value.attempt.problems } : undefined;
-  const again = await take(3, "high", missed ? repaintNote(missed) : "your best version", repairing).catch(() => null);
+  let n = 3;
+  // First, where every problem can be pinned to an area, repair only that area (Nano Banana 3 mask
+  // edit, Dec 14): the photo, the rest of the type and the art can't move. Cheap (about 3 cents).
+  if (repair.geminiKey && final.status === "fulfilled" && missed) {
+    const size = pngSize(Buffer.from(final.value.painting.base64, "base64"));
+    const rects = size ? maskPlan(missed, final.value.read, size, { logoByCode: Boolean(x.logo), keep: keptWidth(format) }) : null;
+    if (rects) {
+      await set((j) => ({ ...j, status: "painting", stage: "Repairing what didn't pass" }));
+      const fixed = await take(n++, "high", "", repairing, { rects, verdict: missed }).catch((err) => {
+        console.error("Masked repair failed:", err instanceof Error ? err.message : String(err));
+        return null;
+      });
+      if (fixed?.verdict.pass) {
+        await set((j) => ({ ...j, status: "done", stage: "Done", result: { attempt: fixed.attempt.n, mediaType: fixed.mediaType } }));
+        return;
+      }
+    }
+  }
+  // Then one whole repaint told what failed.
+  await set((j) => ({ ...j, status: "painting", stage: "Repainting what didn't pass" }));
+  const againN = n;
+  const again = await take(againN, "high", missed ? repaintNote(missed) : "your best version", repairing).catch(() => null);
   if (again?.verdict.pass) {
-    await set((j) => ({ ...j, status: "done", stage: "Done", result: { attempt: 3, mediaType: again.mediaType } }));
+    await set((j) => ({ ...j, status: "done", stage: "Done", result: { attempt: againN, mediaType: again.mediaType } }));
     return;
   }
   // The quick take passed even though the finals didn't: it becomes the result rather than nothing.
@@ -201,4 +236,28 @@ async function buildB(
     stage: "Done",
     b: { html: fillEchoes(layer!.html, x.slots).slice(0, 30000), css: layer!.css.slice(0, 30000), usesPhoto: Boolean(x.photo) && /data-slot=["']?photo/.test(layer!.html), rationale: layer!.rationale.slice(0, 12), plateMediaType: r.mediaType },
   }));
+}
+
+/**
+ * Repairs only the masked areas of a painting with Nano Banana 3, then sets the repaired areas back
+ * into the original pixels, so nothing outside the mask can change even by a shade (the model may
+ * nudge a few pixels outside it while blending). Any surprise (a painting that isn't a plain PNG, an
+ * answer of another size) is a failed take, and the whole repaint runs instead.
+ */
+async function repairInPlace(repair: Repair, painting: string, rects: MaskRect[], values: { business_name: string; copy: string; problems: string }): Promise<SketchResult> {
+  const edit = repair.maskEdit ?? maskEdit;
+  const px = decodePng(Buffer.from(painting, "base64"));
+  if (!px || !repair.geminiKey) return { ok: false, model: null, error: "The painting couldn't be read for a masked repair.", billed: false };
+  const { w, h } = px;
+  const mask = new Uint8Array(w * h);
+  for (const r of rects) for (let y = r.y; y < Math.min(h, r.y + r.h); y++) mask.fill(255, y * w + r.x, y * w + Math.min(w, r.x + r.w));
+  const filled = fillPrompt("mask-repair", CONTENT.prompts["mask-repair"], values);
+  // Base and mask both go as lossless, opaque PNGs (the API refuses a transparent base).
+  const r = await edit({ apiKey: repair.geminiKey, base: encodePng(w, h, px.rgb, 3).toString("base64"), mask: encodePng(w, h, mask, 1).toString("base64"), text: `${filled.system}\n\n${filled.user}` });
+  if (!r.ok) return r;
+  const out = r.mediaType === "image/png" ? decodePng(Buffer.from(r.base64, "base64")) : null;
+  if (!out || out.w !== w || out.h !== h) return { ok: false, model: r.model, error: `${r.model} answered ${out ? `${out.w}x${out.h}` : "an unreadable image"}, not ${w}x${h}`, billed: true };
+  const merged = px.rgb.slice();
+  for (let i = 0; i < w * h; i++) if (mask[i]) merged.set(out.rgb.subarray(i * 3, i * 3 + 3), i * 3);
+  return { ...r, mediaType: "image/png", base64: encodePng(w, h, merged, 3).toString("base64") };
 }

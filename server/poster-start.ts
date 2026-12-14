@@ -7,12 +7,13 @@ import { backgroundDeps } from "./bold-start.ts";
 import type { PosterTrigger, StartPosterBackground } from "./poster.ts";
 
 export const openaiKey = () => process.env.OPENAI_API_KEY?.trim() || undefined;
+export const geminiKey = () => process.env.GEMINI_API_KEY?.trim() || undefined;
 
 export function posterStarter(req: Request): StartPosterBackground {
   const onNetlify = Boolean(process.env.NETLIFY || process.env.AWS_LAMBDA_FUNCTION_NAME);
   if (!onNetlify) {
     return async (t: PosterTrigger) => {
-      void runPoster(backgroundDeps(), t, openaiKey());
+      void runPoster(backgroundDeps(), t, openaiKey(), undefined, { geminiKey: geminiKey() });
     };
   }
   return async (t: PosterTrigger) => {

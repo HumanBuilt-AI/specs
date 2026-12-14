@@ -12,6 +12,8 @@ When the brief names a logo spot, the brand's logo is set there by code later, s
 
 Then compare the photo on the poster with the owner's photo (the third image, when there is one). Cropping, tinting, a paper frame or tape are fine. Repainted faces, new or changed people, signs, rooms or storefronts are `changed`: the poster would show a place or people that aren't the owner's. If no third image is given, answer `none_given`.
 
+Last, in `regions`, give a rough box around each entry in `text` (the same words) and around each painted logo you counted (text `logo`), in percent of the poster's width and height from its top-left corner. A repair may repaint only those boxes, so make each one cover the whole line or mark, never less.
+
 # User
 
 The poster is the first image; the brand's real logo is the second. {{photo_line}}
