@@ -9,6 +9,8 @@
 //   POST /api/posters/status  the job as it stands (stage, attempts, result)
 //   POST /api/posters/image   the finished poster's image bytes
 //   POST /api/posters/plate   the B version's painted plate (text-free art the browser sets type over)
+//   POST /api/posters/edit    a change the owner asks for on the finished poster, in their words
+//   POST /api/posters/version which of the poster's versions is shown (step back through edits)
 //
 // The background run (server/poster-run.ts) checks a per-job token before doing anything, so only
 // a job this file started can spend money, and every call is reserved against the daily cap first.
@@ -31,6 +33,8 @@ export type PosterAttempt = {
   problems: string[];
   /** A masked repair (Nano Banana 3): only the failed areas were repainted. */
   masked?: boolean;
+  /** An owner's change (Nano Banana 3 edit, Dec 14): their words. */
+  edit?: string;
   /** On a repaint: what it fixed, what it left, and anything it broke, against the painting it repaired. */
   repair?: { fixed: string[]; unresolved: string[]; introduced: string[] };
   model: string;
@@ -54,26 +58,43 @@ export type PosterJob = {
   firstLook?: { attempt: number; mediaType: string };
   /** Set when a painting passed every check. */
   result?: { attempt: number; mediaType: string };
-  /** The 11x17 poster's print copy (Nano Banana 3 upscale to 4K), stored in parts that each fit a function response. */
-  print?: { status: "working" | "ready" | "failed"; mediaType?: string; parts?: number; seconds?: number };
+  /** The 11x17 poster's print copy (Nano Banana 3 upscale to 4K) of the version shown, stored in parts that each fit a function response. */
+  print?: PosterPrint;
+  /** Every print copy made, by the painting it was made from, so stepping back to a version brings its print back. */
+  prints?: Record<string, PosterPrint>;
+  /** The finished painting, then each change the owner asked for that passed the checks, oldest first. */
+  versions?: PosterVersion[];
+  /** The owner's latest change: working while it paints and is checked; failed leaves the poster as it was. */
+  edit?: { status: "working" | "done" | "failed"; ask: string; ran: boolean; note?: string };
+  /** Changes asked for so far (each one spends), against LIMITS.posterEdits. */
+  editsUsed?: number;
+  /** Server only: the Nano Banana 3 interaction that made `attempt`, so a follow-up edit continues it. */
+  chain?: { interactionId: string; attempt: number };
   /** The B version (painted plate, real type set by code), when both paintings failed a check. */
   b?: { html: string; css: string; usesPhoto: boolean; rationale: { decision: string; choice: string; reason: string; cites: string[] }[]; plateMediaType: string };
   error?: string;
 };
 
-export type PosterTrigger = { sessionId: string; postId: string; token: string };
+export type PosterPrint = { status: "working" | "ready" | "failed"; attempt?: number; mediaType?: string; parts?: number; seconds?: number };
+export type PosterVersion = { attempt: number; mediaType: string; ask?: string };
+
+/** `kind: "edit"` runs the owner's change on a finished poster; without it, the painting. */
+export type PosterTrigger = { sessionId: string; postId: string; token: string; kind?: "edit" };
 /** Starts the background run. Live: a request to the background function. Tests and local dev: in-process. */
 export type StartPosterBackground = (t: PosterTrigger) => Promise<void>;
 
 export const posterKey = (sessionId: string, postId: string) => `poster/${sessionId}/${postId}`;
 export const posterImageKey = (sessionId: string, postId: string, n: number) => `poster/${sessionId}/${postId}/paint/${n}`;
 export const posterPlateKey = (sessionId: string, postId: string) => `poster/${sessionId}/${postId}/plate`;
-export const posterPrintKey = (sessionId: string, postId: string, part: number) => `poster/${sessionId}/${postId}/print/${part}`;
+/** Print copies made before edits (no attempt) keep their old key. */
+export const posterPrintKey = (sessionId: string, postId: string, part: number, attempt?: number) => (attempt == null ? `poster/${sessionId}/${postId}/print/${part}` : `poster/${sessionId}/${postId}/print/${attempt}/${part}`);
 /** Netlify caps a function's response at about 6 MB, so the print copy is served in parts of 4 MB. */
 export const PRINT_PART_BYTES = 4 * 1024 * 1024;
 
 const PostBody = z.strictObject({ sessionId: id, postId: id });
 const StartBody = z.strictObject({ sessionId: id, postId: id, format: z.enum(OUTPUT_FORMATS).optional() });
+const EditBody = z.strictObject({ sessionId: id, postId: id, ask: z.string().trim().min(1).max(LIMITS.messageChars) });
+const VersionBody = z.strictObject({ sessionId: id, postId: id, attempt: z.number().int().min(1).max(50) });
 const ImageBody = z.strictObject({ sessionId: id, postId: id, which: z.enum(["final", "first", "print"]).optional(), part: z.number().int().min(0).max(20).optional() });
 
 export async function loadPosterJob(kv: KV, sessionId: string, postId: string) {
@@ -86,10 +107,16 @@ export function updatePosterJob(kv: KV, sessionId: string, postId: string, chang
   }, (j) => ({ ...change(j), updatedAt: new Date().toISOString() }));
 }
 
-/** What the browser sees: no token. */
+/** What the browser sees: no token, no interaction id. */
 export function posterView(j: PosterJob) {
-  const { token: _token, ...rest } = j;
-  return rest;
+  const { token: _token, chain: _chain, ...rest } = j;
+  return { ...rest, versions: versionsOf(j), editsLeft: Math.max(0, LIMITS.posterEdits - (j.editsUsed ?? 0)) };
+}
+
+/** A finished job's versions: the painting it finished with, then the owner's changes that passed. */
+export function versionsOf(j: PosterJob): PosterVersion[] {
+  if (j.versions?.length) return j.versions;
+  return j.status === "done" && j.result ? [{ attempt: j.result.attempt, mediaType: j.result.mediaType }] : [];
 }
 
 export async function startPoster(req: Request, deps: Deps, startBackground: StartPosterBackground, painterReady: boolean) {
@@ -147,7 +174,7 @@ export async function posterImage(req: Request, deps: Deps) {
   if (body.which === "print") {
     const part = body.part ?? 0;
     if (job?.status !== "done" || job.print?.status !== "ready" || part >= (job.print.parts ?? 0)) throw new Refusal(404, "no_print", "This poster has no print copy.");
-    const bytes = await deps.kv.getBytes(posterPrintKey(body.sessionId, body.postId, part));
+    const bytes = await deps.kv.getBytes(posterPrintKey(body.sessionId, body.postId, part, job.print.attempt));
     if (!bytes) throw new Refusal(404, "no_print", "This poster has no print copy.");
     return new Response(bytes, { status: 200, headers: { "content-type": "application/octet-stream", "cache-control": "private, max-age=3600" } });
   }
@@ -167,4 +194,52 @@ export async function posterPlate(req: Request, deps: Deps) {
   const bytes = await deps.kv.getBytes(posterPlateKey(body.sessionId, body.postId));
   if (!bytes) throw new Refusal(404, "no_plate", "This poster has no backup version.");
   return new Response(bytes, { status: 200, headers: { "content-type": job.b.plateMediaType, "cache-control": "private, max-age=3600" } });
+}
+
+/**
+ * A change the owner asks for on a finished poster, in their words ("make the headline bigger").
+ * Nano Banana 3 edits the poster as it stands in the background; the edit is read back and judged
+ * like any painting, and only one that passes becomes a new version. Each change spends, so there
+ * are LIMITS.posterEdits per output, claimed up front and given back if the edit fails on our side.
+ */
+export async function editPoster(req: Request, deps: Deps, startBackground: StartPosterBackground, editorReady: boolean) {
+  const body = parseBody(EditBody, await readJson(req, LIMITS.jsonBodyBytes));
+  if (!editorReady) throw new Refusal(503, "edits_off", "Changing a finished poster isn't set up on this server yet.");
+  await assertGenerationOpen(deps.kv, deps.settings, deps.now());
+  await loadSession(deps.kv, body.sessionId, deps.now());
+  let token = "";
+  const job = await updatePosterJob(deps.kv, body.sessionId, body.postId, (j) => {
+    if (j.status !== "done" || !j.result) throw new Refusal(409, "not_done", "The poster isn't finished yet.");
+    if (j.edit?.status === "working") throw new Refusal(409, "edit_running", "The last change is still being made.");
+    if ((j.editsUsed ?? 0) >= LIMITS.posterEdits) throw new Refusal(429, "edit_cap", `Each output takes ${LIMITS.posterEdits} changes, and they've been used.`);
+    token = j.token;
+    // The print copy shown so far belongs to the version shown now; keep it by that version (a
+    // copy made before edits keeps its old storage key, so it keeps no attempt either).
+    const prints = j.print && j.print.status !== "working" ? { [String(j.result.attempt)]: j.print, ...j.prints } : j.prints;
+    return { ...j, versions: versionsOf(j), ...(prints ? { prints } : {}), edit: { status: "working", ask: body.ask, ran: false }, editsUsed: (j.editsUsed ?? 0) + 1 };
+  });
+  try {
+    await startBackground({ sessionId: body.sessionId, postId: body.postId, token, kind: "edit" });
+  } catch (err) {
+    console.error("Poster edit didn't start:", err instanceof Error ? err.message : String(err));
+    await updatePosterJob(deps.kv, body.sessionId, body.postId, (j) => ({ ...j, edit: { status: "failed", ask: body.ask, ran: true, note: "The change couldn't start. Try again in a minute." }, editsUsed: Math.max(0, (j.editsUsed ?? 1) - 1) }));
+    throw new Refusal(503, "edit_unavailable", "The change couldn't start. Try again in a minute.");
+  }
+  return json(posterView(job), 202);
+}
+
+/** Shows one of the poster's versions (the original or an earlier change), and the print copy made from it, if any. */
+export async function posterVersion(req: Request, deps: Deps) {
+  const body = parseBody(VersionBody, await readJson(req, LIMITS.jsonBodyBytes));
+  await loadSession(deps.kv, body.sessionId, deps.now());
+  const job = await updatePosterJob(deps.kv, body.sessionId, body.postId, (j) => {
+    if (j.status !== "done") throw new Refusal(409, "not_done", "The poster isn't finished yet.");
+    if (j.edit?.status === "working") throw new Refusal(409, "edit_running", "Wait for the change being made.");
+    const v = versionsOf(j).find((x) => x.attempt === body.attempt);
+    if (!v) throw new Refusal(404, "no_version", "This poster has no such version.");
+    const print = j.prints?.[String(v.attempt)];
+    const { print: _old, ...rest } = j;
+    return { ...rest, versions: versionsOf(j), result: { attempt: v.attempt, mediaType: v.mediaType }, ...(print ? { print } : {}) };
+  });
+  return json(posterView(job));
 }

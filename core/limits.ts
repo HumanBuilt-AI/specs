@@ -48,6 +48,8 @@ export const LIMITS = {
   postersPerSession: 3,
   /** Paints per output: a quick first look and the final painted side by side, then one repaint of the final told what failed. Then the B fallback. */
   posterPaints: 3,
+  /** Changes an owner can ask for on one finished output (Nano Banana 3 edits, about 5 cents each, each checked like the painting). */
+  posterEdits: 4,
   sessionHours: 24,
   liveSessionsPerIpPerDay: 3,
 

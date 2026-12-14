@@ -391,3 +391,25 @@ test("a palette with a headline color says so in the kit", () => {
   assert.equal(tidy.length, 2, "same colors with a different headline aren't duplicates, and the owner's hex counts as offered");
   assert.equal(tidy[0]!.heading, "#FF189B");
 });
+
+test("with a finished poster on screen, a change meant for it goes to the poster, not the kit; without one, target poster is ignored", async () => {
+  const change = (user: string) =>
+    /<visual_system>/.test(user)
+      ? { say: "I'll make the headline bigger on your poster.", component: "none", props: "{}", chunk: "visual-system", about: "Bigger headline", target: "poster" }
+      : intakeTurnFor(user);
+  const { deps, sent } = makeDeps({ intake: change });
+  const { sid } = await draftedSession(deps);
+  await view(await turn(deps, { sessionId: sid }));
+
+  const asked = await view(await turn(deps, { sessionId: sid, ask: "make the headline bigger", poster: "poster" }));
+  assert.match(sent.at(-1)!.user, /<open_poster>\nThe owner has a finished, painted poster on screen/);
+  const t = asked.turns.at(-1)! as unknown as { poster?: boolean; call: unknown; asked: string };
+  assert.equal(t.poster, true);
+  assert.equal(t.call, null);
+  assert.equal(t.asked, "make the headline bigger");
+
+  // No poster on screen: the same answer is just words, never sent to a poster.
+  const plain = await view(await turn(deps, { sessionId: sid, ask: "make the headline bigger" }));
+  assert.match(sent.at(-1)!.user, /<open_poster>\nNone/);
+  assert.equal((plain.turns.at(-1)! as unknown as { poster?: boolean }).poster, undefined);
+});
