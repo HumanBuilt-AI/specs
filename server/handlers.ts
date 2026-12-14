@@ -23,6 +23,7 @@ import { checkDoc, checkFont, checkImage, checkPdf, checkUrl } from "./uploads.t
 import { uploadLabel, type UploadKind } from "../core/extract.ts";
 import { isHex } from "../core/colors.ts";
 import { PicksSchema } from "../core/picks.ts";
+import { StarterSchema } from "../core/starter.ts";
 
 export type Deps = { kv: KV; settings: Settings; now: () => Date; verifyTurnstile: VerifyTurnstile; callStep: CallStep };
 
@@ -389,6 +390,22 @@ const remaining = (posts: number, regens: number) => ({
   postsLeft: LIMITS.postsPerSession - posts,
   regenerationsLeft: LIMITS.regenerationsPerSession - regens,
 });
+
+// ---------- a quick start ----------
+
+const StarterBody = z.strictObject({ sessionId: id, starter: StarterSchema });
+
+/**
+ * Saves the business name and line a starter kit is made from (core/starter.ts). No model call, so
+ * it's free. Any time: a full kit built later takes over, and the starter's name fills in if the
+ * uploads never said it.
+ */
+export async function saveStarter(req: Request, deps: Deps) {
+  const body = parseBody(StarterBody, await readJson(req, LIMITS.jsonBodyBytes));
+  await loadSession(deps.kv, body.sessionId, deps.now());
+  const s = await updateSession(deps.kv, body.sessionId, (s) => ({ ...s, starter: body.starter }));
+  return json({ starter: s.starter });
+}
 
 // ---------- what the owner sets before reading ----------
 
